@@ -1,0 +1,11 @@
+# Aegyce `agt` Repository Guidelines
+
+This repository maintains the standalone, zero-daemon **`agt`** Rust library and CLI (`1.0`) for creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.
+
+- **English Default + Synchronized Chinese Documentation**: Source comments, CLI `--help`, error messages, `README.md`, and `docs/*.md` are written in English by default. Maintain synchronized Simplified Chinese documentation (`README.zh-CN.md`, `docs/*.zh-CN.md`) with Shields.io `flat-square` language badges directly below the `# Title` (`#8C2F39` active, `#555555` inactive), linking only to existing files. Keep each document in a single language.
+- **External-Only `docs/`**: `docs/` contains only external user and developer documentation for the public `.agt` package format and `agt` CLI/library. Do not place internal development processes, planning notes, test logs, or non-public operating system internals in `docs/` or anywhere in this repository.
+- **Version Freeze**: `agt` and `.agt` packages use strict two-part versions (`X.Y`, currently `1.0`). `Cargo.toml` retains three-part `1.0.0` solely for Cargo syntax; `agt --version` prints `agt 1.0`, and `.agt` validation rejects three-part versions with no fallback.
+- **Safety & Pure-Rust Portability**: Keep `unsafe_code = "forbid"` in `Cargo.toml`. Keep `agt` self-contained with zero daemon dependencies, zero internal path dependencies, and zero runtime external binary dependencies.
+- **Security & Privacy Hygiene**: Never commit private keys, signing credentials, or personal secrets. Keep archive guards strict (no symlinks, no path traversal, no prebuilt native binaries, no private keys, no `.venv`/`__pycache__`, and no unversioned `python`/`python3` shebangs).
+- **License**: Original content in this repository is licensed under **CC BY-NC 4.0** ([LICENSE](LICENSE)). Commercial use requires separate written permission ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)). Retain the complete unmodified `LICENSE` and `COMMERCIAL-LICENSE.md`, and do not re-license third-party dependencies.
+- **Pre-Commit Verification**: Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before committing changes.

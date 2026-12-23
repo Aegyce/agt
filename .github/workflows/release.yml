@@ -1,0 +1,158 @@
+name: Release agt
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.0)'
+        required: true
+        default: 'v1.0'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-agt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_name: agt-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_name: agt-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate two-part release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a two-part release tag such as v1.0, got: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify built binary version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/agt"
+          OUT="$("$BIN" --version)"
+          echo "Built binary reports: $OUT"
+          test "$OUT" = "agt ${VERSION}"
+
+      - name: Package release tarball and SHA-256 checksum
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCHIVE_BASE: ${{ matrix.archive_name }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/${ARCHIVE_BASE}-${VERSION}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/agt" "$STAGE/agt"
+          chmod 0755 "$STAGE/agt"
+          cp LICENSE COMMERCIAL-LICENSE.md README.md README.zh-CN.md "$STAGE/"
+          TARBALL="${ARCHIVE_BASE}-${VERSION}.tar.gz"
+          tar -C dist -czf "dist/${TARBALL}" "${ARCHIVE_BASE}-${VERSION}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$TARBALL" > "${TARBALL}.sha256"
+            else
+              shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
+            fi
+          )
+          ls -la dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive_name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          cd release-assets
+          for sha in *.tar.gz.sha256; do
+            sha256sum -c "$sha"
+          done
+          cat *.tar.gz.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ASSETS=(*.tar.gz *.tar.gz.sha256 SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            NOTES_FILE="$(mktemp)"
+            {
+              printf 'Standalone `agt` %s CLI release for creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.\n\n' "$VERSION"
+              printf '### Included Prebuilt Archives\n\n'
+              printf -- '- `agt-linux-x86_64-%s.tar.gz` (Linux `x86_64`)\n' "$VERSION"
+              printf -- '- `agt-macos-aarch64-%s.tar.gz` (macOS `aarch64`)\n\n' "$VERSION"
+              printf '### Verification\n\n'
+              printf '```bash\nsha256sum -c SHA256SUMS\n./agt --version\n```\n'
+            } > "$NOTES_FILE"
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --verify-tag \
+              --title "agt ${VERSION}" \
+              --notes-file "$NOTES_FILE"
+            rm -f "$NOTES_FILE"
+          fi
