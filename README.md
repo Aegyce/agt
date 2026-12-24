@@ -2,12 +2,15 @@
 
 [![English (current)](https://img.shields.io/badge/English-8C2F39?style=flat-square)](README.md) [![简体中文 (available)](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-555555?style=flat-square)](README.zh-CN.md)
 
-**`agt`** (`1.0`) is the standalone, zero-daemon Rust CLI and library for creating, packing, signing, verifying, inspecting, and unpacking **Aegyce `.agt`** agent packages (`format_version = "agt/1"`, `schema_version = "aegyce-agent/1"`).
+**`agt`** (`1.0`) is the standalone, zero-daemon Rust CLI and library for searching, installing, managing, creating, packing, signing, verifying, inspecting, and unpacking **Aegyce `.agt`** agent packages (`format_version = "agt/1"`, `schema_version = "aegyce-agent/1"`).
 
-Built in pure Rust with `#![forbid(unsafe_code)]`, `agt` works offline across Linux and macOS with no external daemon or runtime OpenSSL dependency, producing archives and compiled `META-INF/descriptor.pb` descriptors that are byte-for-byte compatible with [Aegyce OS](https://github.com/Aegyce/Aegyce) `1.0`.
+Built in pure Rust with `#![forbid(unsafe_code)]` and pure-Rust HTTPS (`rustls` + `webpki-roots`), `agt` runs across Linux and macOS with no external daemon or runtime OpenSSL dependency. It ships with the compiled-in official publisher root certificate and stays byte-for-byte compatible with [Aegyce OS](https://github.com/Aegyce/Aegyce) `1.0`.
 
 ## Key Capabilities
 
+- **Marketplace Search (`agt search`)**: Query the official marketplace catalog (`https://aegyce.com/marketplace/catalog.json` with automatic fallback) by free text, `kind:<kind>`, or `@<namespace>`.
+- **Verified Installation (`agt install`)**: Install agents by `<agent_id>`, `<agent_id>@<X.Y>`, or local `.agt` file. Marketplace installs verify byte-exact SHA-256 digests plus full offline X.509 certificate chains, CRLs, `revoked_keys`, and `certified` namespace policy against compiled-in or configured trust roots. Automatically hands off to `aegyce agent install` when an Aegyce OS runtime is present, or installs cleanly into a local managed directory (`~/.local/share/agt`).
+- **Installed Inventory (`agt list`, `agt remove`)**: List installed agents (delegating to `aegyce agent list` on Aegyce OS or reading the local `registry.json` elsewhere) and remove locally managed standalone agents.
 - **Scaffold (`agt init`)**: Generate a spec-compliant `.agt` source directory ready to pack immediately.
 - **Deterministic Packaging (`agt pack`)**: Compile `META-INF/descriptor.pb` (stored uncompressed), compute `META-INF/manifest.json` (`tree_sha256` and `descriptor_sha256`), and enforce strict path, permission, binary, secret, and Python shebang guards.
 - **Cryptographic Signing (`agt sign`)**: Attach a detached RFC 5652 CMS Ed25519 signature (`META-INF/signature.cms`), publisher certificate (`META-INF/signer.der`), and optional intermediate CA chain (`META-INF/chain/*.der`).
@@ -42,6 +45,27 @@ cargo build --release --locked
 
 ## Quick Start
 
+### Search & Install from Marketplace
+
+```bash
+# 1. List available official agents
+agt search
+
+# 2. Filter by kind or publisher namespace
+agt search kind:domain @aegyce
+
+# 3. Verify and install an official agent (auto-detects Aegyce OS runtime or installs to ~/.local/share/agt)
+agt install codecraft
+
+# 4. List installed agents
+agt list
+
+# 5. Remove a locally managed standalone agent
+agt remove codecraft --target local
+```
+
+### Author, Sign & Verify `.agt` Packages
+
 ```bash
 # 1. Scaffold a new .agt agent package
 agt init ./my-agent --name my-agent --namespace acme --kind domain --python 3.12
@@ -70,7 +94,7 @@ agt unpack my-agent-1.0-signed.agt --output ./unpacked-agent --verify-trust-dir 
 
 ## Using `agt` as a Rust Library
 
-Add `agt` as a dependency to parse, validate, compile, sign, verify, or unpack `.agt` archives directly in Rust:
+Add `agt` as a dependency to parse, validate, compile, sign, verify, unpack, or install `.agt` archives directly in Rust:
 
 ```rust
 use agt::archive::Archive;

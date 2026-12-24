@@ -2,12 +2,15 @@
 
 [![简体中文（当前）](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-8C2F39?style=flat-square)](README.zh-CN.md) [![English (available)](https://img.shields.io/badge/English-555555?style=flat-square)](README.md)
 
-**`agt`**（`1.0`）是独立、零守护进程的纯 Rust 命令行工具与库，用于创建、打包、签名、验证、查看与安全解包 **Aegyce `.agt`** Agent 能力包（`format_version = "agt/1"`、`schema_version = "aegyce-agent/1"`）。
+**`agt`**（`1.0`）是独立、零守护进程的纯 Rust 命令行工具与库，用于检索、安装、管理、创建、打包、签名、验证、查看与安全解包 **Aegyce `.agt`** Agent 能力包（`format_version = "agt/1"`、`schema_version = "aegyce-agent/1"`）。
 
-`agt` 强制禁用 `unsafe` 代码（`unsafe_code = "forbid"`），无需守护进程或外部 OpenSSL 运行时依赖即可在 Linux 与 macOS 离线运行，生成的归档结构与编译态 `META-INF/descriptor.pb` 与 [Aegyce OS](https://github.com/Aegyce/Aegyce) `1.0` 保持字节级一致。
+`agt` 强制禁用 `unsafe` 代码（`unsafe_code = "forbid"`），采用纯 Rust HTTPS 栈（`rustls` + `webpki-roots`），无需守护进程或外部 OpenSSL 运行时依赖即可在 Linux 与 macOS 运行；内置官方发布者根证书，并与 [Aegyce OS](https://github.com/Aegyce/Aegyce) `1.0` 保持字节级格式兼容。
 
 ## 核心能力
 
+- **市场检索（`agt search`）**：查询官方市场目录（默认 `https://aegyce.com/marketplace/catalog.json`，支持自动备源回退），支持关键词、`kind:<类型>` 与 `@<命名空间>` 组合筛选。
+- **验签安装（`agt install`）**：支持按 `<agent_id>`、`<agent_id>@<X.Y>` 或本地 `.agt` 文件安装。市场安装强制校验精确 SHA-256 摘要，并依据内置或指定信任根执行完整离线 X.509 证书链、CRL 吊销列表、`revoked_keys` 与 `certified` 命名空间策略校验；检测到 Aegyce OS 运行时后自动安全移交 `aegyce agent install`，否则解包至本地托管目录（`~/.local/share/agt`）。
+- **已装清单与移除（`agt list`、`agt remove`）**：查看已安装的 Agent（在 Aegyce OS 上自动委托 `aegyce agent list`，独立环境读取本地 `registry.json`），并支持移除本地独立安装的 Agent。
 - **初始化脚手架（`agt init`）**：一键生成符合规范、可直接打包的 `.agt` 源码目录。
 - **确定性打包（`agt pack`）**：编译无压缩存储的 `META-INF/descriptor.pb`，生成规范化 `META-INF/manifest.json`（含 `tree_sha256` 与 `descriptor_sha256`），并强制执行路径、权限、预编译二进制、私钥与 Python shebang 安全守卫。
 - **密码学签名（`agt sign`）**：附加分离式 RFC 5652 CMS Ed25519 签名（`META-INF/signature.cms`）、发布者证书（`META-INF/signer.der`）以及可选中间证书链（`META-INF/chain/*.der`）。
@@ -42,6 +45,27 @@ cargo build --release --locked
 
 ## 快速上手
 
+### 检索与安装市场 Agent
+
+```bash
+# 1. 查看全部官方市场 Agent
+agt search
+
+# 2. 按类型或发布者命名空间筛选
+agt search kind:domain @aegyce
+
+# 3. 验签并安装官方 Agent（自动识别 Aegyce OS 运行时，或在无运行时环境安装至 ~/.local/share/agt）
+agt install codecraft
+
+# 4. 查看已安装清单
+agt list
+
+# 5. 移除本地独立安装的 Agent
+agt remove codecraft --target local
+```
+
+### 构建、签名与验证 `.agt` 能力包
+
 ```bash
 # 1. 初始化一个新的 .agt Agent 源码目录
 agt init ./my-agent --name my-agent --namespace acme --kind domain --python 3.12
@@ -70,7 +94,7 @@ agt unpack my-agent-1.0-signed.agt --output ./unpacked-agent --verify-trust-dir 
 
 ## 作为 Rust 库集成
 
-在 Rust 项目中引入 `agt` 库即可直接完成 `.agt` 解析、打包、签名、验签与解包：
+在 Rust 项目中引入 `agt` 库即可直接完成 `.agt` 解析、打包、签名、验签、解包与市场安装：
 
 ```rust
 use agt::archive::Archive;

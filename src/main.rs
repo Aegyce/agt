@@ -1,5 +1,5 @@
 //! Standalone `agt` CLI for creating, packing, signing, verifying, inspecting,
-//! and unpacking Aegyce `.agt` agent packages.
+//! unpacking, searching, and installing Aegyce `.agt` agent packages.
 
 use std::{
     fs::{self, File},
@@ -14,6 +14,10 @@ use agt::{
     crypto::{TrustStore, sign_archive, verify_archive_signature},
     guard::{bounded_read, read_tree},
     init::{InitOptions, scaffold_package},
+    install::{
+        InstallOptions, InstallOutcome, InstallReport, InstallTarget, ListReport, RemoveReport,
+        SearchReport, install_agent, list_agents, load_catalog, remove_agent, search_catalog,
+    },
     proto::AgentDescriptorPb,
     spec::{AgentDescriptor, AgentKind, AgentManifest, DESCRIPTOR},
     zip::MAX_ARCHIVE,
@@ -26,7 +30,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "agt",
     version = AGT_VERSION,
-    about = "Standalone CLI for creating, packing, signing, verifying, inspecting, and unpacking Aegyce .agt agent packages"
+    about = "Standalone CLI for creating, packing, signing, verifying, inspecting, unpacking, searching, and installing Aegyce .agt agent packages"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -50,8 +54,102 @@ impl From<KindArg> for AgentKind {
     }
 }
 
+impl KindArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Collaboration => "collaboration",
+            Self::Domain => "domain",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum TargetArg {
+    #[default]
+    Auto,
+    Aegyce,
+    Local,
+}
+
+impl From<TargetArg> for InstallTarget {
+    fn from(value: TargetArg) -> Self {
+        match value {
+            TargetArg::Auto => Self::Auto,
+            TargetArg::Aegyce => Self::Aegyce,
+            TargetArg::Local => Self::Local,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Install an agent from the official marketplace catalog or a local .agt archive.
+    Install {
+        /// Agent identifier (<agent_id>, <agent_id>@<X.Y>) or path to a local .agt file.
+        spec: String,
+        /// Marketplace catalog HTTPS URL or local catalog.json file path.
+        #[arg(long)]
+        catalog: Option<String>,
+        /// Explicit publisher trust directory (publishers.pem, revocations.pem, policy.json).
+        #[arg(long)]
+        trust_dir: Option<PathBuf>,
+        /// Installation target: auto (detect Aegyce runtime), aegyce, or local.
+        #[arg(long, value_enum, default_value_t = TargetArg::Auto)]
+        target: TargetArg,
+        /// Local managed directory override (defaults to ~/.local/share/agt).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Allow installing unsigned or uncertified local .agt archives in local mode.
+        #[arg(long)]
+        allow_uncertified: bool,
+        /// Verify and resolve installation plan without modifying disk or invoking runtime.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search agents in the marketplace catalog.
+    Search {
+        /// Optional query tokens (free text, kind:<kind>, or @<namespace>).
+        query: Vec<String>,
+        /// Marketplace catalog HTTPS URL or local catalog.json file path.
+        #[arg(long)]
+        catalog: Option<String>,
+        /// Filter by agent kind.
+        #[arg(long, value_enum)]
+        kind: Option<KindArg>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List installed agents (delegates to Aegyce runtime when active, else local registry).
+    List {
+        /// Listing target: auto (detect Aegyce runtime), aegyce, or local.
+        #[arg(long, value_enum, default_value_t = TargetArg::Auto)]
+        target: TargetArg,
+        /// Local managed directory override (defaults to ~/.local/share/agt).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a locally installed agent from the standalone managed directory.
+    Remove {
+        /// Agent identifier slug to remove.
+        agent_id: String,
+        /// Removal target: auto (detect Aegyce runtime), aegyce, or local.
+        #[arg(long, value_enum, default_value_t = TargetArg::Auto)]
+        target: TargetArg,
+        /// Local managed directory override (defaults to ~/.local/share/agt).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Scaffold a clean, spec-compliant .agt agent source directory.
     Init {
         /// Target directory to initialize (created if absent; must be empty).
@@ -190,6 +288,40 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Command::Install {
+            spec,
+            catalog,
+            trust_dir,
+            target,
+            dir,
+            allow_uncertified,
+            dry_run,
+            json,
+        } => cmd_install(
+            InstallOptions {
+                spec,
+                catalog,
+                trust_dir,
+                target: target.into(),
+                dir,
+                allow_uncertified,
+                dry_run,
+            },
+            json,
+        ),
+        Command::Search {
+            query,
+            catalog,
+            kind,
+            json,
+        } => cmd_search(&query, catalog.as_deref(), kind.map(KindArg::as_str), json),
+        Command::List { target, dir, json } => cmd_list(target.into(), dir.as_deref(), json),
+        Command::Remove {
+            agent_id,
+            target,
+            dir,
+            json,
+        } => cmd_remove(&agent_id, target.into(), dir.as_deref(), json),
         Command::Init {
             dir,
             name,
@@ -500,6 +632,215 @@ fn print_inspect(summary: &InspectSummary) {
     println!("descriptor_sha256: {}", summary.descriptor_sha256);
     println!("tree_sha256: {}", summary.tree_sha256);
     println!("signature_status: {}", summary.signature_status);
+}
+
+fn cmd_install(options: InstallOptions, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    match install_agent(&options)? {
+        InstallOutcome::DelegatedToAegyce(_) => Ok(()),
+        InstallOutcome::Report(report) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_install(&report);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_search(
+    query_parts: &[String],
+    catalog: Option<&str>,
+    kind: Option<&str>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let loaded = load_catalog(catalog)?;
+    let joined = query_parts.join(" ");
+    let query = (!joined.trim().is_empty()).then_some(joined.as_str());
+    let report = search_catalog(&loaded, query, kind);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_search(&report);
+    }
+    Ok(())
+}
+
+fn cmd_list(
+    target: InstallTarget,
+    dir: Option<&Path>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(report) = list_agents(target, dir, json)? {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_list(&report);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_remove(
+    agent_id: &str,
+    target: InstallTarget,
+    dir: Option<&Path>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = remove_agent(agent_id, target, dir)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_remove(&report);
+    }
+    Ok(())
+}
+
+fn print_install(report: &InstallReport) {
+    let action = if report.dry_run {
+        "dry-run"
+    } else {
+        "installed"
+    };
+    let dest = report
+        .install_path
+        .as_deref()
+        .or(report.aegyce_bin.as_deref())
+        .unwrap_or("-");
+    println!(
+        "{action} {} {} (target={}, source={}, namespace={}, trust_verified={}, certified={}, dest={})",
+        report.agent_id,
+        report.version,
+        report.target,
+        report.source,
+        report.publisher_namespace,
+        report.trust_verified,
+        report.certified_namespace,
+        dest
+    );
+}
+
+fn print_search(report: &SearchReport) {
+    if report.agents.is_empty() {
+        println!("No matching agents found.");
+        return;
+    }
+    let id_w = report
+        .agents
+        .iter()
+        .map(|a| a.agent_id.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let ver_w = report
+        .agents
+        .iter()
+        .map(|a| a.version.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let kind_w = report
+        .agents
+        .iter()
+        .map(|a| a.kind.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let ns_w = report
+        .agents
+        .iter()
+        .map(|a| a.publisher_namespace.len())
+        .max()
+        .unwrap_or(9)
+        .max(9);
+    println!(
+        "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  SUMMARY",
+        "AGENT", "VERSION", "KIND", "NAMESPACE"
+    );
+    for agent in &report.agents {
+        let summary = truncate_summary(agent.primary_summary(), 72);
+        println!(
+            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {}",
+            agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, summary
+        );
+    }
+}
+
+fn print_list(report: &ListReport) {
+    if report.agents.is_empty() {
+        println!("No locally installed agents.");
+        return;
+    }
+    let id_w = report
+        .agents
+        .iter()
+        .map(|a| a.agent_id.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let ver_w = report
+        .agents
+        .iter()
+        .map(|a| a.version.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let kind_w = report
+        .agents
+        .iter()
+        .map(|a| a.kind.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let ns_w = report
+        .agents
+        .iter()
+        .map(|a| a.publisher_namespace.len())
+        .max()
+        .unwrap_or(9)
+        .max(9);
+    println!(
+        "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<11}  PATH",
+        "AGENT", "VERSION", "KIND", "NAMESPACE", "TRUST"
+    );
+    for agent in &report.agents {
+        let trust_label = if agent.trust_verified && agent.certified_namespace {
+            "certified"
+        } else if agent.trust_verified {
+            "trusted"
+        } else if agent.signed {
+            "signed"
+        } else {
+            "uncertified"
+        };
+        println!(
+            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<11}  {}",
+            agent.agent_id,
+            agent.version,
+            agent.kind,
+            agent.publisher_namespace,
+            trust_label,
+            agent.install_path
+        );
+    }
+}
+
+fn print_remove(report: &RemoveReport) {
+    match &report.version {
+        Some(ver) => println!("removed {} {} from {}", report.agent_id, ver, report.dir),
+        None => println!("removed {} from {}", report.agent_id, report.dir),
+    }
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        return single_line;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = single_line.chars().take(keep).collect();
+    format!("{prefix}...")
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {

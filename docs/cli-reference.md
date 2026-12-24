@@ -15,6 +15,86 @@ Exit status is `0` on success and non-zero (`1`) on validation, cryptographic, o
 
 ---
 
+## `agt install`
+
+Install an agent from the official marketplace catalog (`<agent_id>` or `<agent_id>@<X.Y>`) or from a local `.agt` archive path.
+
+```bash
+agt install <SPEC> \
+  [--catalog <URL_OR_PATH>] \
+  [--trust-dir <DIR>] \
+  [--target auto|aegyce|local] \
+  [--dir <DIR>] \
+  [--allow-uncertified] \
+  [--dry-run] \
+  [--json]
+```
+
+| Argument / Flag | Required | Default | Description |
+| --- | --- | --- | --- |
+| `<SPEC>` | Yes | — | `<agent_id>`, `<agent_id>@<X.Y>`, or path to a local `.agt` file. |
+| `--catalog <URL_OR_PATH>` | No | `https://aegyce.com/marketplace/catalog.json` | Credential-free HTTPS catalog URL or local `catalog.json` path (falls back to `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json` when omitted). |
+| `--trust-dir <DIR>` | No | Auto-resolved | Explicit trust directory (`publishers.pem`, optional `revocations.pem` and `policy.json`). Overrides system `/etc/aegyce-runtime/publishers/` and the compiled-in official root CA. |
+| `--target <TARGET>` | No | `auto` | `auto` detects an active Aegyce OS runtime (`AEGYCE_CLI_BIN` or `/run/aegyce-runtime-access-portal/login.sock` + `/usr/bin/aegyce`) and delegates to `aegyce agent install <abs.agt>`, otherwise installs into the local managed directory. `aegyce` forces runtime handoff; `local` forces standalone local installation. |
+| `--dir <DIR>` | No | `~/.local/share/agt` | Local managed directory override (`agents/<agent_id>/<version>/` + `registry.json`). |
+| `--allow-uncertified` | No | `false` | Permit installing unsigned or self-signed local `.agt` files in `local` mode (marketplace installs and revoked certificates are never bypassed). |
+| `--dry-run` | No | `false` | Resolve, download, and verify integrity and trust without modifying disk or invoking `aegyce`. |
+| `--json` | No | `false` | Emit structured JSON output (in local mode or `--dry-run`). |
+
+Marketplace installs enforce credential-free HTTPS, bounded transfer sizes (`<= 2 MiB` catalog/trust, `<= 35 MiB` archive), exact SHA-256 verification against `catalog.json`, and full offline RFC 5280 certificate chain, CRL, `revoked_keys`, and `certified` namespace verification. Network fetches never replace the compiled-in root CA certificate.
+
+---
+
+## `agt search`
+
+Query the marketplace catalog and filter entries by free text, `kind:<kind>`, or `@<namespace>`.
+
+```bash
+agt search [QUERY...] [--catalog <URL_OR_PATH>] [--kind general|collaboration|domain] [--json]
+```
+
+| Argument / Flag | Required | Description |
+| --- | --- | --- |
+| `[QUERY...]` | No | Optional whitespace-separated filter tokens (`text`, `kind:<kind>`, or `@<namespace>`). |
+| `--catalog <URL_OR_PATH>` | No | Credential-free HTTPS catalog URL or local `catalog.json` path. |
+| `--kind <KIND>` | No | Filter by agent kind (`general`, `collaboration`, or `domain`). |
+| `--json` | No | Emit structured JSON output (`{"catalog": "...", "count": N, "agents": [...]}`). |
+
+---
+
+## `agt list`
+
+List installed agents. Delegates to `<aegyce_bin> agent list [--json]` when Aegyce runtime is active, or reads local `registry.json` in standalone mode.
+
+```bash
+agt list [--target auto|aegyce|local] [--dir <DIR>] [--json]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--target <TARGET>` | `auto` | `auto`, `aegyce`, or `local`. |
+| `--dir <DIR>` | `~/.local/share/agt` | Local managed directory override. |
+| `--json` | `false` | Emit structured JSON output. |
+
+---
+
+## `agt remove`
+
+Remove a locally installed agent (`agents/<agent_id>` and its entry in `registry.json`). When targeting an active Aegyce OS runtime, `agt remove` refuses to mutate system-managed agents and directs users to manage them via `aegyce` (`/agents`).
+
+```bash
+agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
+```
+
+| Argument / Flag | Required | Default | Description |
+| --- | --- | --- | --- |
+| `<AGENT_ID>` | Yes | — | Agent identifier slug to remove. |
+| `--target <TARGET>` | No | `auto` | `auto`, `aegyce`, or `local`. |
+| `--dir <DIR>` | No | `~/.local/share/agt` | Local managed directory override. |
+| `--json` | No | `false` | Emit structured JSON output. |
+
+---
+
 ## `agt init`
 
 Scaffold a clean, spec-compliant `.agt` source directory ready to pack immediately.

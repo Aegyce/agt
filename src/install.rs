@@ -1,0 +1,1598 @@
+//! Marketplace catalog discovery, verified installation, runtime handoff,
+//! and local standalone agent registry management.
+
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use ureq::{
+    Agent,
+    config::{Config, RedirectAuthHeaders},
+    tls::{RootCerts, TlsConfig, TlsProvider},
+};
+use url::Url;
+
+use crate::{
+    AGT_VERSION, PackageError,
+    archive::Archive,
+    crypto::{PublisherPolicy, TrustStore, TrustVerification, verify_archive_signature},
+    digest,
+    guard::bounded_read,
+    invalid,
+    spec::{
+        agent_id as valid_agent_id, identifier as valid_namespace, is_sha256_hex, parse_version,
+    },
+    zip::MAX_ARCHIVE,
+};
+
+/// Compiled-in public Aegyce OS Official Publisher Root X.509 certificate.
+pub const OFFICIAL_ROOT_PEM: &[u8] = include_bytes!("official_root.pem");
+
+/// Primary official marketplace catalog URL.
+pub const DEFAULT_CATALOG_URL: &str = "https://aegyce.com/marketplace/catalog.json";
+/// Fallback official marketplace catalog URL.
+pub const FALLBACK_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json";
+/// Official marketplace CRL bundle URL.
+pub const DEFAULT_TRUST_REVOCATIONS_URL: &str =
+    "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/trust/revocations.pem";
+/// Official marketplace publisher trust policy URL.
+pub const DEFAULT_TRUST_POLICY_URL: &str =
+    "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/trust/policy.json";
+
+/// System-managed trust directory on Aegyce OS.
+pub const SYSTEM_TRUST_DIR: &str = "/etc/aegyce-runtime/publishers";
+/// System-managed Aegyce access portal Unix socket path.
+pub const SYSTEM_LOGIN_SOCK: &str = "/run/aegyce-runtime-access-portal/login.sock";
+/// Default Aegyce CLI path on Aegyce OS.
+pub const SYSTEM_AEGYCE_BIN: &str = "/usr/bin/aegyce";
+
+/// Maximum size for remote or local catalog JSON and trust files (2 MiB).
+pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size for remote or local trust metadata files (2 MiB).
+pub const MAX_TRUST_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum download size for a remote `.agt` archive (35 MiB).
+pub const MAX_DOWNLOAD_ARCHIVE_BYTES: usize = 35 * 1024 * 1024;
+
+const MAX_REDIRECTS: usize = 5;
+const REGISTRY_SCHEMA_VERSION: &str = "agt-registry/1";
+const CATALOG_SCHEMA_VERSION: &str = "aegyce-marketplace/1";
+
+/// Target installation and listing mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallTarget {
+    /// Detect Aegyce runtime automatically; fall back to local managed directory.
+    #[default]
+    Auto,
+    /// Delegate to Aegyce OS runtime (`aegyce agent ...`).
+    Aegyce,
+    /// Manage packages in a local standalone directory (`--dir` or `~/.local/share/agt`).
+    Local,
+}
+
+/// Origin of a loaded marketplace catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogOrigin {
+    /// Fetched from an HTTPS URL.
+    Remote(String),
+    /// Loaded from a local filesystem path (stores parent directory).
+    LocalFile { path: PathBuf, dir: PathBuf },
+}
+
+/// Loaded catalog together with its resolved source origin.
+#[derive(Clone, Debug)]
+pub struct LoadedCatalog {
+    pub origin: CatalogOrigin,
+    pub source_display: String,
+    pub catalog: Catalog,
+}
+
+/// Marketplace `catalog.json` document.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Catalog {
+    pub schema_version: String,
+    #[serde(default)]
+    pub marketplace: Option<CatalogMarketplace>,
+    #[serde(default)]
+    pub trust: Option<CatalogTrust>,
+    #[serde(default)]
+    pub agents: Vec<CatalogAgent>,
+}
+
+/// Marketplace metadata block in `catalog.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CatalogMarketplace {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub website: String,
+    #[serde(default)]
+    pub repository: String,
+}
+
+/// Relative trust file pointers in `catalog.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CatalogTrust {
+    #[serde(default)]
+    pub publishers: String,
+    #[serde(default)]
+    pub revocations: String,
+    #[serde(default)]
+    pub policy: String,
+}
+
+/// Multilingual summary block in `catalog.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LocalizedSummary {
+    #[serde(default)]
+    pub en: String,
+    #[serde(default, rename = "zh-CN")]
+    pub zh_cn: String,
+}
+
+/// Single agent release entry in `catalog.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogAgent {
+    pub agent_id: String,
+    pub display_name: String,
+    pub kind: String,
+    pub version: String,
+    #[serde(default)]
+    pub format_version: String,
+    pub publisher_namespace: String,
+    #[serde(default)]
+    pub agent_source_id: String,
+    #[serde(default)]
+    pub python_version: String,
+    #[serde(default)]
+    pub distribution: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub release_tag: String,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    pub sha256: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub summary: LocalizedSummary,
+}
+
+impl CatalogAgent {
+    /// Returns the primary English summary (falling back to Chinese if English is empty).
+    pub fn primary_summary(&self) -> &str {
+        if !self.summary.en.is_empty() {
+            &self.summary.en
+        } else {
+            &self.summary.zh_cn
+        }
+    }
+
+    fn resolve_asset(&self, origin: &CatalogOrigin) -> Result<AssetSource, PackageError> {
+        if let Some(raw) = self.download_url.as_deref() {
+            if raw.starts_with("https://") {
+                return Ok(AssetSource::Https(validate_remote_https_url(raw)?));
+            }
+            if raw.contains("://") {
+                return Err(invalid(format!(
+                    "catalog download_url must use credential-free HTTPS: {raw}"
+                )));
+            }
+            return match origin {
+                CatalogOrigin::LocalFile { dir, .. } => {
+                    Ok(AssetSource::LocalFile(resolve_safe_local_child(dir, raw)?))
+                }
+                CatalogOrigin::Remote(_) => Err(invalid(
+                    "remote catalog must not reference local filesystem paths",
+                )),
+            };
+        }
+
+        match self.distribution.as_str() {
+            "github-release" => {
+                if self.repository.is_empty()
+                    || self.release_tag.is_empty()
+                    || self.asset_name.is_empty()
+                {
+                    return Err(invalid(format!(
+                        "catalog entry '{}' missing github-release coordinates",
+                        self.agent_id
+                    )));
+                }
+                validate_url_segment(&self.release_tag, "release_tag")?;
+                validate_url_segment(&self.asset_name, "asset_name")?;
+                let repo = self.repository.trim_end_matches('/');
+                let raw_url = format!(
+                    "{repo}/releases/download/{}/{}",
+                    self.release_tag, self.asset_name
+                );
+                Ok(AssetSource::Https(validate_remote_https_url(&raw_url)?))
+            }
+            "local" => match origin {
+                CatalogOrigin::LocalFile { dir, .. } => {
+                    if self.asset_name.is_empty() {
+                        return Err(invalid(format!(
+                            "local catalog entry '{}' missing asset_name",
+                            self.agent_id
+                        )));
+                    }
+                    Ok(AssetSource::LocalFile(resolve_safe_local_child(
+                        dir,
+                        &self.asset_name,
+                    )?))
+                }
+                CatalogOrigin::Remote(_) => Err(invalid(
+                    "remote catalog must not use local file distribution",
+                )),
+            },
+            other => Err(invalid(format!(
+                "unsupported catalog distribution '{other}' for '{}'",
+                self.agent_id
+            ))),
+        }
+    }
+}
+
+enum AssetSource {
+    Https(Url),
+    LocalFile(PathBuf),
+}
+
+/// Parsed user install specification (`<agent_id>`, `<agent_id>@<X.Y>`, or local `.agt` file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallSpec {
+    LocalFile(PathBuf),
+    Marketplace {
+        agent_id: String,
+        version: Option<String>,
+    },
+}
+
+/// Options for `agt install`.
+#[derive(Clone, Debug)]
+pub struct InstallOptions {
+    pub spec: String,
+    pub catalog: Option<String>,
+    pub trust_dir: Option<PathBuf>,
+    pub target: InstallTarget,
+    pub dir: Option<PathBuf>,
+    pub allow_uncertified: bool,
+    pub dry_run: bool,
+}
+
+/// Structured result for `agt install` (used for `--json` and tests).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstallReport {
+    pub installed: bool,
+    pub dry_run: bool,
+    pub target: String,
+    pub source: String,
+    pub agent_id: String,
+    pub display_name: String,
+    pub kind: String,
+    pub version: String,
+    pub publisher_namespace: String,
+    pub sha256: String,
+    pub descriptor_sha256: String,
+    pub tree_sha256: String,
+    pub signed: bool,
+    pub trust_verified: bool,
+    pub certified_namespace: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aegyce_bin: Option<String>,
+}
+
+/// Outcome returned by [`install_agent`].
+#[derive(Clone, Debug)]
+pub enum InstallOutcome {
+    /// Handed off live to `aegyce agent install <abs.agt>` (stdout/stderr already inherited).
+    DelegatedToAegyce(InstallReport),
+    /// Completed in local managed mode or `--dry-run`.
+    Report(InstallReport),
+}
+
+/// Local standalone registry persisted at `<local_dir>/registry.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalRegistry {
+    pub schema_version: String,
+    #[serde(default)]
+    pub agents: Vec<InstalledAgentRecord>,
+}
+
+impl Default for LocalRegistry {
+    fn default() -> Self {
+        Self {
+            schema_version: REGISTRY_SCHEMA_VERSION.to_owned(),
+            agents: Vec::new(),
+        }
+    }
+}
+
+/// Single installed agent record inside `registry.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstalledAgentRecord {
+    pub agent_id: String,
+    pub display_name: String,
+    pub kind: String,
+    pub version: String,
+    pub publisher_namespace: String,
+    pub agent_source_id: String,
+    pub sha256: String,
+    pub descriptor_sha256: String,
+    pub tree_sha256: String,
+    pub signed: bool,
+    pub trust_verified: bool,
+    pub certified_namespace: bool,
+    pub source: String,
+    pub install_path: String,
+    pub installed_at: String,
+}
+
+/// Structured result for `agt search`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchReport {
+    pub catalog: String,
+    pub count: usize,
+    pub agents: Vec<CatalogAgent>,
+}
+
+/// Structured result for `agt list` in local mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListReport {
+    pub target: String,
+    pub dir: String,
+    pub count: usize,
+    pub agents: Vec<InstalledAgentRecord>,
+}
+
+/// Structured result for `agt remove` in local mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoveReport {
+    pub removed: bool,
+    pub target: String,
+    pub agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub dir: String,
+}
+
+/// Validates that `raw` is a credential-free HTTPS URL without whitespace or control characters.
+pub fn validate_remote_https_url(raw: &str) -> Result<Url, PackageError> {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid(format!("invalid remote HTTPS URL: {raw}")));
+    }
+    let url = Url::parse(raw).map_err(|_| invalid(format!("invalid remote HTTPS URL: {raw}")))?;
+    let authority = raw
+        .strip_prefix("https://")
+        .and_then(|tail| tail.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if url.scheme() != "https"
+        || url.host_str().is_none_or(str::is_empty)
+        || authority.is_empty()
+        || authority.contains('@')
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(format!(
+            "remote URL must be credential-free HTTPS: {raw}"
+        )));
+    }
+    Ok(url)
+}
+
+fn validate_url_segment(segment: &str, label: &str) -> Result<(), PackageError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains(['/', '\\', '?', '#', '@'])
+        || segment.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid(format!("invalid catalog {label}: {segment}")));
+    }
+    Ok(())
+}
+
+fn resolve_safe_local_child(base: &Path, relative: &str) -> Result<PathBuf, PackageError> {
+    if relative.is_empty() {
+        return Err(invalid("empty local asset path in catalog"));
+    }
+    let rel = Path::new(relative);
+    if rel.is_absolute() {
+        return Err(invalid(format!(
+            "catalog local path must be relative: {relative}"
+        )));
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return Err(invalid(format!(
+                    "catalog local path contains forbidden traversal: {relative}"
+                )));
+            }
+        }
+    }
+    Ok(base.join(rel))
+}
+
+fn build_https_agent() -> Agent {
+    #[allow(deprecated)]
+    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::WebPki)
+        .unversioned_rustls_crypto_provider(crypto_provider)
+        .build();
+    Config::builder()
+        .https_only(true)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .user_agent(format!("agt/{AGT_VERSION}"))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .tls_config(tls)
+        .build()
+        .new_agent()
+}
+
+/// Fetches a remote credential-free HTTPS resource with strict redirect validation and size cap.
+pub fn fetch_https_bounded(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, PackageError> {
+    let mut current_url = validate_remote_https_url(raw_url)?;
+    let agent = build_https_agent();
+
+    for hop in 0..=MAX_REDIRECTS {
+        let response = agent
+            .get(current_url.as_str())
+            .call()
+            .map_err(|err| invalid(format!("HTTPS request failed for {current_url}: {err}")))?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(invalid(format!(
+                    "too many HTTPS redirects while fetching {raw_url}"
+                )));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    invalid(format!("redirect missing Location header: {current_url}"))
+                })?;
+            let resolved = current_url
+                .join(location)
+                .map_err(|err| invalid(format!("invalid redirect target '{location}': {err}")))?;
+            current_url = validate_remote_https_url(resolved.as_str())?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(invalid(format!(
+                "HTTPS request failed with status {status} for {current_url}"
+            )));
+        }
+        if let Some(len) = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            && len > max_bytes as u64
+        {
+            return Err(invalid(format!(
+                "remote response from {current_url} exceeds {max_bytes} byte limit"
+            )));
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(invalid(format!(
+                "remote response from {current_url} exceeds {max_bytes} byte limit"
+            )));
+        }
+        return Ok(bytes);
+    }
+    Err(invalid(format!(
+        "exceeded redirect limit while fetching {raw_url}"
+    )))
+}
+
+/// Parses an install `<spec>` into either a local `.agt` file path or a marketplace identifier.
+pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("install target specification must not be empty"));
+    }
+    if trimmed.contains("://") {
+        return Err(invalid(
+            "install target must be <agent_id>, <agent_id>@<X.Y>, or a local .agt file path",
+        ));
+    }
+    let path = Path::new(trimmed);
+    let looks_like_path = trimmed.ends_with(".agt")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('.')
+        || path.exists();
+    if looks_like_path {
+        return Ok(InstallSpec::LocalFile(path.to_path_buf()));
+    }
+    if let Some((id_part, ver_part)) = trimmed.split_once('@') {
+        if ver_part.contains('@') {
+            return Err(invalid(format!("invalid agent specification: {trimmed}")));
+        }
+        if !valid_agent_id(id_part) {
+            return Err(invalid(format!("invalid agent_id '{id_part}'")));
+        }
+        parse_version(ver_part)?;
+        Ok(InstallSpec::Marketplace {
+            agent_id: id_part.to_owned(),
+            version: Some(ver_part.to_owned()),
+        })
+    } else {
+        if !valid_agent_id(trimmed) {
+            return Err(invalid(format!("invalid agent_id '{trimmed}'")));
+        }
+        Ok(InstallSpec::Marketplace {
+            agent_id: trimmed.to_owned(),
+            version: None,
+        })
+    }
+}
+
+/// Loads a marketplace catalog from an explicit URL/path or default primary + fallback URLs.
+pub fn load_catalog(catalog_override: Option<&str>) -> Result<LoadedCatalog, PackageError> {
+    if let Some(source) = catalog_override {
+        return load_single_catalog(source);
+    }
+    match load_single_catalog(DEFAULT_CATALOG_URL) {
+        Ok(loaded) => Ok(loaded),
+        Err(primary_err) => {
+            eprintln!(
+                "agt: primary catalog unavailable ({primary_err}); falling back to {FALLBACK_CATALOG_URL}"
+            );
+            load_single_catalog(FALLBACK_CATALOG_URL).map_err(|fallback_err| {
+                invalid(format!(
+                    "failed to load marketplace catalog from primary ({primary_err}) and fallback ({fallback_err})"
+                ))
+            })
+        }
+    }
+}
+
+fn load_single_catalog(source: &str) -> Result<LoadedCatalog, PackageError> {
+    let (origin, source_display, bytes) = if source.starts_with("https://") {
+        let url = validate_remote_https_url(source)?;
+        let bytes = fetch_https_bounded(url.as_str(), MAX_CATALOG_BYTES)?;
+        (
+            CatalogOrigin::Remote(url.to_string()),
+            url.to_string(),
+            bytes,
+        )
+    } else if source.contains("://") {
+        return Err(invalid(format!(
+            "catalog must be a credential-free HTTPS URL or local file path: {source}"
+        )));
+    } else {
+        let path = PathBuf::from(source);
+        let bytes = bounded_read(&path, MAX_CATALOG_BYTES)?;
+        let canonical = fs::canonicalize(&path)?;
+        let dir = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        (
+            CatalogOrigin::LocalFile {
+                path: canonical.clone(),
+                dir,
+            },
+            canonical.display().to_string(),
+            bytes,
+        )
+    };
+
+    let catalog: Catalog = serde_json::from_slice(&bytes)
+        .map_err(|err| invalid(format!("invalid marketplace catalog JSON: {err}")))?;
+    validate_catalog(&catalog)?;
+    Ok(LoadedCatalog {
+        origin,
+        source_display,
+        catalog,
+    })
+}
+
+fn validate_catalog(catalog: &Catalog) -> Result<(), PackageError> {
+    if catalog.schema_version != CATALOG_SCHEMA_VERSION {
+        return Err(invalid(format!(
+            "unsupported catalog schema_version '{}'",
+            catalog.schema_version
+        )));
+    }
+    for agent in &catalog.agents {
+        if !valid_agent_id(&agent.agent_id) {
+            return Err(invalid(format!(
+                "invalid catalog agent_id '{}'",
+                agent.agent_id
+            )));
+        }
+        parse_version(&agent.version)?;
+        if !is_sha256_hex(&agent.sha256) {
+            return Err(invalid(format!(
+                "invalid catalog sha256 for '{}'",
+                agent.agent_id
+            )));
+        }
+        if !valid_namespace(&agent.publisher_namespace) {
+            return Err(invalid(format!(
+                "invalid catalog publisher_namespace '{}' for '{}'",
+                agent.publisher_namespace, agent.agent_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Filters catalog entries by optional `--kind` and query tokens (`text`, `kind:<k>`, `@<ns>`).
+pub fn search_catalog(
+    loaded: &LoadedCatalog,
+    query: Option<&str>,
+    kind_filter: Option<&str>,
+) -> SearchReport {
+    let kind_lc = kind_filter.map(str::to_ascii_lowercase);
+    let tokens: Vec<String> = query
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    let agents: Vec<CatalogAgent> = loaded
+        .catalog
+        .agents
+        .iter()
+        .filter(|agent| {
+            if let Some(ref k) = kind_lc
+                && !agent.kind.eq_ignore_ascii_case(k)
+            {
+                return false;
+            }
+            for token in &tokens {
+                if let Some(val) = token.strip_prefix("kind:") {
+                    if val.is_empty() || !agent.kind.eq_ignore_ascii_case(val) {
+                        return false;
+                    }
+                } else if let Some(ns) = token.strip_prefix('@') {
+                    if ns.is_empty() || !agent.publisher_namespace.eq_ignore_ascii_case(ns) {
+                        return false;
+                    }
+                } else {
+                    let haystacks = [
+                        agent.agent_id.as_str(),
+                        agent.display_name.as_str(),
+                        agent.kind.as_str(),
+                        agent.publisher_namespace.as_str(),
+                        agent.summary.en.as_str(),
+                        agent.summary.zh_cn.as_str(),
+                    ];
+                    if !haystacks
+                        .iter()
+                        .any(|text| text.to_ascii_lowercase().contains(token.as_str()))
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    SearchReport {
+        catalog: loaded.source_display.clone(),
+        count: agents.len(),
+        agents,
+    }
+}
+
+/// Detects an active Aegyce OS runtime CLI binary via `AEGYCE_CLI_BIN` or system portal socket.
+pub fn detect_aegyce_bin() -> Option<PathBuf> {
+    if let Some(val) = env::var_os("AEGYCE_CLI_BIN")
+        && !val.is_empty()
+    {
+        return Some(PathBuf::from(val));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let sock_ok = fs::metadata(SYSTEM_LOGIN_SOCK)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false);
+        let bin_path = Path::new(SYSTEM_AEGYCE_BIN);
+        let bin_ok = fs::metadata(bin_path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false);
+        if sock_ok && bin_ok {
+            return Some(bin_path.to_path_buf());
+        }
+    }
+    None
+}
+
+fn resolve_target_bin(target: InstallTarget) -> Result<Option<PathBuf>, PackageError> {
+    match target {
+        InstallTarget::Local => Ok(None),
+        InstallTarget::Auto => Ok(detect_aegyce_bin()),
+        InstallTarget::Aegyce => detect_aegyce_bin().map(Some).ok_or_else(|| {
+            invalid(
+                "Aegyce OS runtime not detected (expected /run/aegyce-runtime-access-portal/login.sock and /usr/bin/aegyce, or AEGYCE_CLI_BIN)",
+            )
+        }),
+    }
+}
+
+/// Resolves the local standalone management directory (`--dir`, `$XDG_DATA_HOME/agt`, or `~/.local/share/agt`).
+pub fn resolve_local_dir(dir_override: Option<&Path>) -> Result<PathBuf, PackageError> {
+    if let Some(dir) = dir_override {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return Ok(p.join("agt"));
+        }
+    }
+    let home = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| invalid("HOME environment variable is not set; pass --dir <DIR>"))?;
+    Ok(PathBuf::from(home).join(".local").join("share").join("agt"))
+}
+
+fn default_trust_cache_dir() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return Some(p.join("agt").join("trust"));
+        }
+    }
+    env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("agt").join("trust"))
+}
+
+fn read_optional_regular(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, PackageError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(invalid(format!(
+            "trust file must be a regular file (not symlink): {}",
+            path.display()
+        )));
+    }
+    Ok(Some(bounded_read(path, max_bytes)?))
+}
+
+fn validate_crl_pem(bytes: &[u8]) -> Result<(), PackageError> {
+    let blocks = pem::parse_many(bytes)
+        .map_err(|err| invalid(format!("invalid revocations.pem PEM: {err}")))?;
+    if blocks.is_empty() || blocks.iter().any(|b| b.tag() != "X509 CRL") {
+        return Err(invalid("revocations.pem must contain X509 CRL PEM blocks"));
+    }
+    Ok(())
+}
+
+fn parse_policy_json(bytes: &[u8]) -> Result<PublisherPolicy, PackageError> {
+    serde_json::from_slice(bytes).map_err(|err| invalid(format!("invalid policy.json: {err}")))
+}
+
+fn cache_trust_file(cache_dir: &Path, name: &str, bytes: &[u8]) {
+    let path = cache_dir.join(name);
+    if let Err(err) = write_atomic_checked(&path, bytes) {
+        eprintln!("agt: warning: failed to cache {}: {err}", path.display());
+    }
+}
+
+/// Resolves trust materials following strict priority:
+/// 1. Explicit `--trust-dir`
+/// 2. System `/etc/aegyce-runtime/publishers/` (if readable)
+/// 3. Compiled-in `official_root.pem` + sibling `trust/` (local catalog) or
+///    remote `revocations.pem` & `policy.json` cached in `~/.config/agt/trust/`.
+///
+/// Network or cache NEVER replaces the compiled-in root CA certificate.
+pub fn resolve_trust_store(
+    trust_dir: Option<&Path>,
+    catalog: Option<&LoadedCatalog>,
+    require_revocation_and_policy: bool,
+) -> Result<TrustStore, PackageError> {
+    if let Some(dir) = trust_dir {
+        return TrustStore::from_dir(dir);
+    }
+
+    let system_dir = Path::new(SYSTEM_TRUST_DIR);
+    if system_dir.join("publishers.pem").is_file()
+        && File::open(system_dir.join("publishers.pem")).is_ok()
+    {
+        return TrustStore::from_dir(system_dir);
+    }
+
+    // Always anchor to compiled-in official root CA; never accept root CA from network/cache.
+    let anchors_pem = OFFICIAL_ROOT_PEM.to_vec();
+
+    // If using a local catalog, check sibling trust/ directory first.
+    if let Some(loaded) = catalog
+        && let CatalogOrigin::LocalFile { dir, .. } = &loaded.origin
+    {
+        let rev_rel = loaded
+            .catalog
+            .trust
+            .as_ref()
+            .map(|t| t.revocations.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("trust/revocations.pem");
+        let pol_rel = loaded
+            .catalog
+            .trust
+            .as_ref()
+            .map(|t| t.policy.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("trust/policy.json");
+
+        let rev_path = resolve_safe_local_child(dir, rev_rel)?;
+        let pol_path = resolve_safe_local_child(dir, pol_rel)?;
+        let revocations_pem = read_optional_regular(&rev_path, MAX_TRUST_BYTES)?;
+        if let Some(ref bytes) = revocations_pem {
+            validate_crl_pem(bytes)?;
+        }
+        let policy = read_optional_regular(&pol_path, MAX_TRUST_BYTES)?
+            .map(|b| parse_policy_json(&b))
+            .transpose()?;
+
+        if revocations_pem.is_some() || policy.is_some() || !require_revocation_and_policy {
+            if require_revocation_and_policy && (revocations_pem.is_none() || policy.is_none()) {
+                return Err(invalid(format!(
+                    "local catalog trust directory incomplete under {}",
+                    dir.display()
+                )));
+            }
+            return Ok(TrustStore {
+                anchors_pem,
+                revocations_pem,
+                policy,
+            });
+        }
+    }
+
+    // Remote fetch with safe local cache fallback (never touches anchors_pem).
+    let cache_dir = default_trust_cache_dir();
+
+    let revocations_pem = match fetch_https_bounded(DEFAULT_TRUST_REVOCATIONS_URL, MAX_TRUST_BYTES)
+        .and_then(|bytes| {
+            validate_crl_pem(&bytes)?;
+            Ok(bytes)
+        }) {
+        Ok(bytes) => {
+            if let Some(ref dir) = cache_dir {
+                cache_trust_file(dir, "revocations.pem", &bytes);
+            }
+            Some(bytes)
+        }
+        Err(fetch_err) => {
+            let cached = cache_dir
+                .as_deref()
+                .and_then(|dir| {
+                    read_optional_regular(&dir.join("revocations.pem"), MAX_TRUST_BYTES)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|bytes| validate_crl_pem(bytes).is_ok());
+            if cached.is_none() && require_revocation_and_policy {
+                return Err(invalid(format!(
+                    "failed to fetch revocations.pem and no valid cache exists: {fetch_err}"
+                )));
+            }
+            cached
+        }
+    };
+
+    let policy =
+        match fetch_https_bounded(DEFAULT_TRUST_POLICY_URL, MAX_TRUST_BYTES).and_then(|bytes| {
+            let parsed = parse_policy_json(&bytes)?;
+            Ok((bytes, parsed))
+        }) {
+            Ok((bytes, parsed)) => {
+                if let Some(ref dir) = cache_dir {
+                    cache_trust_file(dir, "policy.json", &bytes);
+                }
+                Some(parsed)
+            }
+            Err(fetch_err) => {
+                let cached = cache_dir
+                    .as_deref()
+                    .and_then(|dir| {
+                        read_optional_regular(&dir.join("policy.json"), MAX_TRUST_BYTES)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|bytes| parse_policy_json(&bytes).ok());
+                if cached.is_none() && require_revocation_and_policy {
+                    return Err(invalid(format!(
+                        "failed to fetch policy.json and no valid cache exists: {fetch_err}"
+                    )));
+                }
+                cached
+            }
+        };
+
+    Ok(TrustStore {
+        anchors_pem,
+        revocations_pem,
+        policy,
+    })
+}
+
+/// Installs an agent from the marketplace catalog or a local `.agt` file.
+pub fn install_agent(options: &InstallOptions) -> Result<InstallOutcome, PackageError> {
+    let spec = parse_install_spec(&options.spec)?;
+    let target_bin = resolve_target_bin(options.target)?;
+
+    match spec {
+        InstallSpec::Marketplace { agent_id, version } => install_from_marketplace(
+            options,
+            &agent_id,
+            version.as_deref(),
+            target_bin.as_deref(),
+        ),
+        InstallSpec::LocalFile(path) => {
+            install_from_local_file(options, &path, target_bin.as_deref())
+        }
+    }
+}
+
+fn install_from_marketplace(
+    options: &InstallOptions,
+    agent_id: &str,
+    requested_version: Option<&str>,
+    target_bin: Option<&Path>,
+) -> Result<InstallOutcome, PackageError> {
+    let loaded = load_catalog(options.catalog.as_deref())?;
+    let entry = loaded
+        .catalog
+        .agents
+        .iter()
+        .find(|a| a.agent_id == agent_id && requested_version.is_none_or(|ver| a.version == ver))
+        .ok_or_else(|| match requested_version {
+            Some(ver) => invalid(format!(
+                "agent '{agent_id}@{ver}' not found in marketplace catalog"
+            )),
+            None => invalid(format!(
+                "agent '{agent_id}' not found in marketplace catalog"
+            )),
+        })?;
+
+    let bytes = match entry.resolve_asset(&loaded.origin)? {
+        AssetSource::Https(url) => fetch_https_bounded(url.as_str(), MAX_DOWNLOAD_ARCHIVE_BYTES)?,
+        AssetSource::LocalFile(path) => bounded_read(&path, MAX_DOWNLOAD_ARCHIVE_BYTES)?,
+    };
+
+    let actual_sha256 = digest(&bytes);
+    if actual_sha256 != entry.sha256 {
+        return Err(invalid(format!(
+            "SHA-256 mismatch for '{}' (expected {}, got {})",
+            entry.agent_id, entry.sha256, actual_sha256
+        )));
+    }
+
+    let archive = Archive::parse(&bytes)?;
+    let pb = archive.descriptor_pb();
+    if pb.agent_id != entry.agent_id {
+        return Err(invalid(format!(
+            "archive agent_id '{}' does not match catalog entry '{}'",
+            pb.agent_id, entry.agent_id
+        )));
+    }
+    if pb.agent_version != entry.version {
+        return Err(invalid(format!(
+            "archive version '{}' does not match catalog entry '{}'",
+            pb.agent_version, entry.version
+        )));
+    }
+    if archive.manifest.source.namespace != entry.publisher_namespace {
+        return Err(invalid(format!(
+            "archive namespace '{}' does not match catalog publisher_namespace '{}'",
+            archive.manifest.source.namespace, entry.publisher_namespace
+        )));
+    }
+    if !entry.agent_source_id.is_empty()
+        && archive.manifest.agent_source_id != entry.agent_source_id
+    {
+        return Err(invalid(format!(
+            "archive agent_source_id '{}' does not match catalog '{}'",
+            archive.manifest.agent_source_id, entry.agent_source_id
+        )));
+    }
+    if !archive.is_signed() {
+        return Err(invalid(format!(
+            "marketplace package '{}' is unsigned and cannot be installed",
+            entry.agent_id
+        )));
+    }
+
+    let trust_store = resolve_trust_store(options.trust_dir.as_deref(), Some(&loaded), true)?;
+    let verification = verify_archive_signature(&archive, Some(&trust_store))?;
+    if !verification.trust_verified || !verification.certified_namespace {
+        return Err(invalid(format!(
+            "marketplace package '{}' publisher namespace '{}' is not certified by trust policy",
+            entry.agent_id, archive.manifest.source.namespace
+        )));
+    }
+
+    finish_install(
+        options,
+        &archive,
+        &actual_sha256,
+        verification,
+        "marketplace",
+        None,
+        target_bin,
+    )
+}
+
+fn install_from_local_file(
+    options: &InstallOptions,
+    path: &Path,
+    target_bin: Option<&Path>,
+) -> Result<InstallOutcome, PackageError> {
+    let bytes = bounded_read(path, MAX_ARCHIVE)?;
+    let actual_sha256 = digest(&bytes);
+    let archive = Archive::parse(&bytes)?;
+    let canonical_source = fs::canonicalize(path)?;
+
+    let verification = if let Some(trust_dir) = options.trust_dir.as_deref() {
+        if !archive.is_signed() {
+            return Err(invalid(
+                "package is unsigned; cannot verify against --trust-dir",
+            ));
+        }
+        let store = TrustStore::from_dir(trust_dir)?;
+        let outcome = verify_archive_signature(&archive, Some(&store))?;
+        if target_bin.is_none() && !outcome.certified_namespace && !options.allow_uncertified {
+            return Err(invalid(format!(
+                "publisher namespace '{}' is not certified; pass --allow-uncertified to install locally",
+                archive.manifest.source.namespace
+            )));
+        }
+        outcome
+    } else if archive.is_signed() {
+        // Always verify detached CMS mathematical signature first.
+        verify_archive_signature(&archive, None)?;
+        if target_bin.is_some() {
+            // Best-effort trust check when handing off to Aegyce OS: reject revoked keys,
+            // while allowing uncertified/unknown-CA packages to reach AccessService + PAM L2 admission.
+            match resolve_trust_store(None, None, false)
+                .and_then(|store| verify_archive_signature(&archive, Some(&store)))
+            {
+                Ok(outcome) => outcome,
+                Err(err) if is_revocation_error(&err) => return Err(err),
+                Err(_) => TrustVerification {
+                    trust_verified: false,
+                    certified_namespace: false,
+                },
+            }
+        } else {
+            // Local mode: verify against resolved trust roots; reject revocations unconditionally,
+            // and require --allow-uncertified if untrusted or uncertified.
+            match resolve_trust_store(None, None, false)
+                .and_then(|store| verify_archive_signature(&archive, Some(&store)))
+            {
+                Ok(outcome) if outcome.trust_verified && outcome.certified_namespace => outcome,
+                Ok(outcome) => {
+                    if !options.allow_uncertified {
+                        return Err(invalid(format!(
+                            "publisher namespace '{}' is not certified; pass --allow-uncertified to install locally",
+                            archive.manifest.source.namespace
+                        )));
+                    }
+                    outcome
+                }
+                Err(err) if is_revocation_error(&err) => return Err(err),
+                Err(_) => {
+                    if !options.allow_uncertified {
+                        return Err(invalid(
+                            "package signature is not trusted by official publisher roots; pass --allow-uncertified to install locally",
+                        ));
+                    }
+                    TrustVerification {
+                        trust_verified: false,
+                        certified_namespace: false,
+                    }
+                }
+            }
+        }
+    } else {
+        // Unsigned local .agt
+        if target_bin.is_none() && !options.allow_uncertified {
+            return Err(invalid(
+                "package is unsigned/uncertified; pass --allow-uncertified to install locally",
+            ));
+        }
+        TrustVerification {
+            trust_verified: false,
+            certified_namespace: false,
+        }
+    };
+
+    finish_install(
+        options,
+        &archive,
+        &actual_sha256,
+        verification,
+        "local-file",
+        Some(&canonical_source),
+        target_bin,
+    )
+}
+
+fn is_revocation_error(err: &PackageError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("revoked")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_install(
+    options: &InstallOptions,
+    archive: &Archive,
+    sha256: &str,
+    verification: TrustVerification,
+    source_kind: &str,
+    existing_local_path: Option<&Path>,
+    target_bin: Option<&Path>,
+) -> Result<InstallOutcome, PackageError> {
+    let pb = archive.descriptor_pb();
+    if let Some(aegyce_bin) = target_bin {
+        let report = InstallReport {
+            installed: !options.dry_run,
+            dry_run: options.dry_run,
+            target: "aegyce".to_owned(),
+            source: source_kind.to_owned(),
+            agent_id: pb.agent_id.clone(),
+            display_name: pb.name.clone(),
+            kind: pb.kind.clone(),
+            version: pb.agent_version.clone(),
+            publisher_namespace: pb.source_namespace.clone(),
+            sha256: sha256.to_owned(),
+            descriptor_sha256: archive.manifest.descriptor_sha256.clone(),
+            tree_sha256: archive.manifest.tree_sha256.clone(),
+            signed: archive.is_signed(),
+            trust_verified: verification.trust_verified,
+            certified_namespace: verification.certified_namespace,
+            install_path: None,
+            aegyce_bin: Some(aegyce_bin.display().to_string()),
+        };
+        if options.dry_run {
+            return Ok(InstallOutcome::Report(report));
+        }
+        handoff_to_aegyce_install(aegyce_bin, archive, existing_local_path)?;
+        return Ok(InstallOutcome::DelegatedToAegyce(report));
+    }
+
+    let local_dir = resolve_local_dir(options.dir.as_deref())?;
+    let version_dir = local_dir
+        .join("agents")
+        .join(&pb.agent_id)
+        .join(&pb.agent_version);
+
+    let report = InstallReport {
+        installed: !options.dry_run,
+        dry_run: options.dry_run,
+        target: "local".to_owned(),
+        source: source_kind.to_owned(),
+        agent_id: pb.agent_id.clone(),
+        display_name: pb.name.clone(),
+        kind: pb.kind.clone(),
+        version: pb.agent_version.clone(),
+        publisher_namespace: pb.source_namespace.clone(),
+        sha256: sha256.to_owned(),
+        descriptor_sha256: archive.manifest.descriptor_sha256.clone(),
+        tree_sha256: archive.manifest.tree_sha256.clone(),
+        signed: archive.is_signed(),
+        trust_verified: verification.trust_verified,
+        certified_namespace: verification.certified_namespace,
+        install_path: Some(version_dir.display().to_string()),
+        aegyce_bin: None,
+    };
+
+    if options.dry_run {
+        return Ok(InstallOutcome::Report(report));
+    }
+
+    install_into_local_dir(&local_dir, archive, sha256, verification, source_kind)?;
+    Ok(InstallOutcome::Report(report))
+}
+
+fn handoff_to_aegyce_install(
+    aegyce_bin: &Path,
+    archive: &Archive,
+    existing_local_path: Option<&Path>,
+) -> Result<(), PackageError> {
+    let mut temp_guard = None;
+    let abs_path = if let Some(local) = existing_local_path {
+        fs::canonicalize(local)?
+    } else {
+        let mut temp = tempfile::Builder::new()
+            .prefix(&format!("agt-{}-", archive.descriptor_pb().agent_id))
+            .suffix(".agt")
+            .tempfile()?;
+        temp.write_all(archive.bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        temp.as_file().sync_all()?;
+        let canonical = fs::canonicalize(temp.path())?;
+        temp_guard = Some(temp);
+        canonical
+    };
+
+    let status = Command::new(aegyce_bin)
+        .args(["agent", "install"])
+        .arg(&abs_path)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|err| invalid(format!("failed to execute {}: {err}", aegyce_bin.display())))?;
+
+    drop(temp_guard);
+
+    if !status.success() {
+        return Err(invalid(format!(
+            "{} agent install exited with status {status}",
+            aegyce_bin.display()
+        )));
+    }
+    Ok(())
+}
+
+fn install_into_local_dir(
+    base_dir: &Path,
+    archive: &Archive,
+    sha256: &str,
+    verification: TrustVerification,
+    source_kind: &str,
+) -> Result<PathBuf, PackageError> {
+    let pb = archive.descriptor_pb();
+    if !valid_agent_id(&pb.agent_id) {
+        return Err(invalid(format!("unsafe agent_id '{}'", pb.agent_id)));
+    }
+    parse_version(&pb.agent_version)?;
+
+    let agent_root = base_dir.join("agents").join(&pb.agent_id);
+    fs::create_dir_all(&agent_root)?;
+
+    let staging = tempfile::Builder::new()
+        .prefix(".staging-")
+        .tempdir_in(&agent_root)?;
+    archive.unpack_to(staging.path())?;
+
+    let version_dir = agent_root.join(&pb.agent_version);
+    let staged_path = staging.keep();
+
+    let replace_result = if version_dir.exists() {
+        let backup_parent = tempfile::Builder::new()
+            .prefix(".backup-")
+            .tempdir_in(&agent_root)?;
+        let backup_slot = backup_parent.path().join("prev");
+        fs::rename(&version_dir, &backup_slot)?;
+        match fs::rename(&staged_path, &version_dir) {
+            Ok(()) => {
+                drop(backup_parent);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::rename(&backup_slot, &version_dir);
+                let _ = fs::remove_dir_all(&staged_path);
+                Err(err)
+            }
+        }
+    } else {
+        match fs::rename(&staged_path, &version_dir) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged_path);
+                Err(err)
+            }
+        }
+    };
+    replace_result?;
+
+    let mut registry = load_local_registry(base_dir)?;
+    registry.agents.retain(|a| a.agent_id != pb.agent_id);
+    registry.agents.push(InstalledAgentRecord {
+        agent_id: pb.agent_id.clone(),
+        display_name: pb.name.clone(),
+        kind: pb.kind.clone(),
+        version: pb.agent_version.clone(),
+        publisher_namespace: pb.source_namespace.clone(),
+        agent_source_id: archive.manifest.agent_source_id.clone(),
+        sha256: sha256.to_owned(),
+        descriptor_sha256: archive.manifest.descriptor_sha256.clone(),
+        tree_sha256: archive.manifest.tree_sha256.clone(),
+        signed: archive.is_signed(),
+        trust_verified: verification.trust_verified,
+        certified_namespace: verification.certified_namespace,
+        source: source_kind.to_owned(),
+        install_path: version_dir.display().to_string(),
+        installed_at: current_utc_timestamp(),
+    });
+    registry.agents.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+    save_local_registry(base_dir, &registry)?;
+    Ok(version_dir)
+}
+
+/// Lists installed agents, delegating to `aegyce agent list [--json]` when Aegyce runtime is active.
+pub fn list_agents(
+    target: InstallTarget,
+    dir: Option<&Path>,
+    json: bool,
+) -> Result<Option<ListReport>, PackageError> {
+    if let Some(aegyce_bin) = resolve_target_bin(target)? {
+        let mut cmd = Command::new(&aegyce_bin);
+        cmd.args(["agent", "list"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let status = cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|err| invalid(format!("failed to execute {}: {err}", aegyce_bin.display())))?;
+        if !status.success() {
+            return Err(invalid(format!(
+                "{} agent list exited with status {status}",
+                aegyce_bin.display()
+            )));
+        }
+        return Ok(None);
+    }
+
+    let local_dir = resolve_local_dir(dir)?;
+    let registry = load_local_registry(&local_dir)?;
+    Ok(Some(ListReport {
+        target: "local".to_owned(),
+        dir: local_dir.display().to_string(),
+        count: registry.agents.len(),
+        agents: registry.agents,
+    }))
+}
+
+/// Removes a locally installed agent or reports OS governance policy in Aegyce runtime mode.
+pub fn remove_agent(
+    agent_id: &str,
+    target: InstallTarget,
+    dir: Option<&Path>,
+) -> Result<RemoveReport, PackageError> {
+    if !valid_agent_id(agent_id) {
+        return Err(invalid(format!("invalid agent_id '{agent_id}'")));
+    }
+    if resolve_target_bin(target)?.is_some() {
+        return Err(invalid(
+            "system-managed agents on Aegyce OS are governed via `aegyce` (`/agents`) to preserve OS immutability and audit boundaries; pass `--target local` to manage local standalone installations",
+        ));
+    }
+
+    let local_dir = resolve_local_dir(dir)?;
+    let mut registry = load_local_registry(&local_dir)?;
+    let agent_dir = local_dir.join("agents").join(agent_id);
+    let existing_record = registry
+        .agents
+        .iter()
+        .find(|a| a.agent_id == agent_id)
+        .cloned();
+
+    let dir_exists = match fs::symlink_metadata(&agent_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(invalid(format!(
+                    "refusing to remove symlinked agent directory: {}",
+                    agent_dir.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+
+    if existing_record.is_none() && !dir_exists {
+        return Err(invalid(format!(
+            "agent '{agent_id}' is not installed in {}",
+            local_dir.display()
+        )));
+    }
+
+    if dir_exists {
+        fs::remove_dir_all(&agent_dir)?;
+    }
+    registry.agents.retain(|a| a.agent_id != agent_id);
+    save_local_registry(&local_dir, &registry)?;
+
+    Ok(RemoveReport {
+        removed: true,
+        target: "local".to_owned(),
+        agent_id: agent_id.to_owned(),
+        version: existing_record.map(|r| r.version),
+        dir: local_dir.display().to_string(),
+    })
+}
+
+/// Reads `<base_dir>/registry.json`, returning an empty registry if not present.
+pub fn load_local_registry(base_dir: &Path) -> Result<LocalRegistry, PackageError> {
+    let reg_path = base_dir.join("registry.json");
+    let Some(bytes) = read_optional_regular(&reg_path, MAX_CATALOG_BYTES)? else {
+        return Ok(LocalRegistry::default());
+    };
+    let registry: LocalRegistry = serde_json::from_slice(&bytes)
+        .map_err(|err| invalid(format!("invalid local registry.json: {err}")))?;
+    Ok(registry)
+}
+
+fn save_local_registry(base_dir: &Path, registry: &LocalRegistry) -> Result<(), PackageError> {
+    fs::create_dir_all(base_dir)?;
+    let reg_path = base_dir.join("registry.json");
+    let mut json = serde_json::to_vec_pretty(registry)
+        .map_err(|err| invalid(format!("failed to serialize registry.json: {err}")))?;
+    json.push(b'\n');
+    write_atomic_checked(&reg_path, &json)
+}
+
+pub(crate) fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), PackageError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(invalid(format!(
+            "refusing to overwrite symlink: {}",
+            path.display()
+        )));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_timestamp(secs)
+}
+
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_root_pem_is_valid_ca_certificate() {
+        let blocks = pem::parse_many(OFFICIAL_ROOT_PEM).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].tag(), "CERTIFICATE");
+        let (_, cert) = x509_parser::parse_x509_certificate(blocks[0].contents()).unwrap();
+        assert!(cert.is_ca());
+    }
+
+    #[test]
+    fn remote_https_url_guardrails() {
+        assert!(validate_remote_https_url("https://aegyce.com/marketplace/catalog.json").is_ok());
+        assert!(
+            validate_remote_https_url(
+                "https://objects.githubusercontent.com/release/aesy-1.0.agt?sig=abc&exp=123"
+            )
+            .is_ok()
+        );
+        for bad in [
+            "http://aegyce.com/marketplace/catalog.json",
+            "https://user:pass@aegyce.com/catalog.json",
+            "https://user@aegyce.com/catalog.json",
+            "file:///etc/passwd",
+            "ftp://aegyce.com/catalog.json",
+            "https://aegyce.com/catalog.json#frag",
+            "https://aegyce.com/bad path",
+        ] {
+            assert!(validate_remote_https_url(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_install_spec_variants() {
+        assert_eq!(
+            parse_install_spec("aesy").unwrap(),
+            InstallSpec::Marketplace {
+                agent_id: "aesy".into(),
+                version: None,
+            }
+        );
+        assert_eq!(
+            parse_install_spec("app-compat@1.0").unwrap(),
+            InstallSpec::Marketplace {
+                agent_id: "app-compat".into(),
+                version: Some("1.0".into()),
+            }
+        );
+        assert_eq!(
+            parse_install_spec("./demo-1.0.agt").unwrap(),
+            InstallSpec::LocalFile(PathBuf::from("./demo-1.0.agt"))
+        );
+        assert!(parse_install_spec("aesy@1.0.0").is_err());
+        assert!(parse_install_spec("https://example.com/a.agt").is_err());
+    }
+
+    #[test]
+    fn utc_timestamp_formatting_epoch_and_known_date() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_766_534_400), "2025-12-24T00:00:00Z");
+    }
+}

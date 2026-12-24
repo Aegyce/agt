@@ -1,6 +1,6 @@
 # Aegyce `agt` Repository Guidelines
 
-This repository maintains the standalone, zero-daemon **`agt`** Rust library and CLI (`1.0`) for creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.
+This repository maintains the standalone, zero-daemon **`agt`** Rust library and CLI (`1.0`) for creating, packing, signing, verifying, inspecting, unpacking, searching, and installing Aegyce `.agt` agent packages.
 
 - **English Default + Synchronized Chinese Documentation**: Source comments, CLI `--help`, error messages, `README.md`, and `docs/*.md` are written in English by default. Maintain synchronized Simplified Chinese documentation (`README.zh-CN.md`, `docs/*.zh-CN.md`) with Shields.io `flat-square` language badges directly below the `# Title` (`#8C2F39` active, `#555555` inactive), linking only to existing files. Keep each document in a single language.
 - **External-Only `docs/`**: `docs/` contains only external user and developer documentation for the public `.agt` package format and `agt` CLI/library. Do not place internal development processes, planning notes, test logs, or non-public operating system internals in `docs/` or anywhere in this repository.

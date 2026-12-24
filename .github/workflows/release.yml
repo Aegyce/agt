@@ -143,7 +143,7 @@ jobs:
           else
             NOTES_FILE="$(mktemp)"
             {
-              printf 'Standalone `agt` %s CLI release for creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.\n\n' "$VERSION"
+              printf 'Standalone `agt` %s CLI release for searching, installing, creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.\n\n' "$VERSION"
               printf '### Included Prebuilt Archives\n\n'
               printf -- '- `agt-linux-x86_64-%s.tar.gz` (Linux `x86_64`)\n' "$VERSION"
               printf -- '- `agt-macos-aarch64-%s.tar.gz` (macOS `aarch64`)\n\n' "$VERSION"

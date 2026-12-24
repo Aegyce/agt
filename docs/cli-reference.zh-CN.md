@@ -15,6 +15,86 @@
 
 ---
 
+## `agt install`
+
+从官方市场目录（`<agent_id>` 或 `<agent_id>@<X.Y>`）或本地 `.agt` 归档安装 Agent。
+
+```bash
+agt install <SPEC> \
+  [--catalog <URL_OR_PATH>] \
+  [--trust-dir <DIR>] \
+  [--target auto|aegyce|local] \
+  [--dir <DIR>] \
+  [--allow-uncertified] \
+  [--dry-run] \
+  [--json]
+```
+
+| 参数 / 选项 | 必需 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `<SPEC>` | 是 | — | `<agent_id>`、`<agent_id>@<X.Y>` 或本地 `.agt` 文件路径。 |
+| `--catalog <URL_OR_PATH>` | 否 | `https://aegyce.com/marketplace/catalog.json` | 无凭据 HTTPS 目录地址或本地 `catalog.json` 路径（未指定时主源不可达会自动回退至 `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`）。 |
+| `--trust-dir <DIR>` | 否 | 自动解析 | 显式信任目录（包含 `publishers.pem` 及可选 `revocations.pem`、`policy.json`），优先级高于 `/etc/aegyce-runtime/publishers/` 与编译内置官方根证书。 |
+| `--target <TARGET>` | 否 | `auto` | `auto` 自动检测本机 Aegyce OS 运行时（`AEGYCE_CLI_BIN` 或 `/run/aegyce-runtime-access-portal/login.sock` 与 `/usr/bin/aegyce`），检测到则移交 `aegyce agent install <abs.agt>`，否则安装至本地托管目录；`aegyce` 强制移交运行时；`local` 强制本地独立安装。 |
+| `--dir <DIR>` | 否 | `~/.local/share/agt` | 本地独立托管目录覆盖路径（解包至 `agents/<agent_id>/<version>/` 并原子更新 `registry.json`）。 |
+| `--allow-uncertified` | 否 | `false` | 仅在 `local` 模式下允许安装未签名或自签名的本地 `.agt` 文件（市场安装与已吊销证书不可绕过）。 |
+| `--dry-run` | 否 | `false` | 执行解析、下载、SHA-256 核验与信任链校验，但不写入磁盘也不调用 `aegyce`。 |
+| `--json` | 否 | `false` | 输出结构化 JSON（适用于本地模式或 `--dry-run`）。 |
+
+市场安装强制仅允许无凭据 HTTPS、严格限制下载大小（目录与信任文件 `<= 2 MiB`，归档 `<= 35 MiB`）、核对精确 SHA-256，并离线验证完整 RFC 5280 证书链、CRL 吊销列表、`revoked_keys` 与 `certified` 命名空间策略；网络拉取永远不会替换编译内置根证书。
+
+---
+
+## `agt search`
+
+查询市场目录，并支持按文本、`kind:<类型>` 与 `@<命名空间>` 筛选。
+
+```bash
+agt search [QUERY...] [--catalog <URL_OR_PATH>] [--kind general|collaboration|domain] [--json]
+```
+
+| 参数 / 选项 | 必需 | 说明 |
+| --- | --- | --- |
+| `[QUERY...]` | 否 | 可选查询词（支持自由文本、`kind:<类型>` 与 `@<命名空间>`）。 |
+| `--catalog <URL_OR_PATH>` | 否 | 无凭据 HTTPS 目录地址或本地 `catalog.json` 路径。 |
+| `--kind <KIND>` | 否 | 按 Agent 类型筛选（`general`、`collaboration` 或 `domain`）。 |
+| `--json` | 否 | 输出结构化 JSON（`{"catalog": "...", "count": N, "agents": [...]}`）。 |
+
+---
+
+## `agt list`
+
+列出已安装的 Agent。检测到 Aegyce 运行时则自动委托 `<aegyce_bin> agent list [--json]`，否则读取本地托管目录的 `registry.json`。
+
+```bash
+agt list [--target auto|aegyce|local] [--dir <DIR>] [--json]
+```
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--target <TARGET>` | `auto` | `auto`、`aegyce` 或 `local`。 |
+| `--dir <DIR>` | `~/.local/share/agt` | 本地独立托管目录覆盖路径。 |
+| `--json` | `false` | 输出结构化 JSON。 |
+
+---
+
+## `agt remove`
+
+移除本地独立托管目录中的已安装 Agent（删除 `agents/<agent_id>` 并更新 `registry.json`）。在 Aegyce OS 运行时模式下会拒绝直接修改系统托管的 Agent，并提示通过 `aegyce`（`/agents`）管理以维护系统不可变与审计边界。
+
+```bash
+agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
+```
+
+| 参数 / 选项 | 必需 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `<AGENT_ID>` | 是 | — | 待移除的 Agent 标识名。 |
+| `--target <TARGET>` | 否 | `auto` | `auto`、`aegyce` 或 `local`。 |
+| `--dir <DIR>` | 否 | `~/.local/share/agt` | 本地独立托管目录覆盖路径。 |
+| `--json` | 否 | `false` | 输出结构化 JSON。 |
+
+---
+
 ## `agt init`
 
 初始化一个符合 `.agt` 规范、可直接执行 `agt pack` 的干净源码目录。
@@ -161,7 +241,7 @@ agt inspect <FILE.agt>... [--json]
 
 ## `agt unpack`
 
-先完整校验 `.agt` 归档（以及可选信任目录验签），再将正文文件（不含 `META-INF/`）安全解包至干净目录。
+先完整校验 `.agt` 归档（以及可选信任目录验签），再将包内文件（不含 `META-INF/`）安全解包至干净目录。
 
 ```bash
 agt unpack <FILE.agt> --output <DIR> [--verify-trust-dir <DIR>]

@@ -9,6 +9,7 @@ pub mod archive;
 pub mod crypto;
 pub mod guard;
 pub mod init;
+pub mod install;
 pub mod proto;
 pub mod spec;
 pub mod zip;
