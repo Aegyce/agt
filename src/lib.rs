@@ -11,6 +11,7 @@ pub mod guard;
 pub mod init;
 pub mod install;
 pub mod proto;
+pub mod repo;
 pub mod spec;
 pub mod zip;
 

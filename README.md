@@ -8,8 +8,9 @@ Built in pure Rust with `#![forbid(unsafe_code)]` and pure-Rust HTTPS (`rustls` 
 
 ## Key Capabilities
 
-- **Marketplace Search (`agt search`)**: Query the official marketplace catalog (`https://aegyce.com/marketplace/catalog.json` with automatic fallback) by free text, `kind:<kind>`, or `@<namespace>`.
-- **Verified Installation (`agt install`)**: Install agents by `<agent_id>`, `<agent_id>@<X.Y>`, or local `.agt` file. Marketplace installs verify byte-exact SHA-256 digests plus full offline X.509 certificate chains, CRLs, `revoked_keys`, and `certified` namespace policy against compiled-in or configured trust roots. Automatically hands off to `aegyce agent install` when an Aegyce OS runtime is present, or installs cleanly into a local managed directory (`~/.local/share/agt`).
+- **DNF-Style Multi-Repository Configuration (`agt repo`)**: Manage system (`/etc/agt/agt.toml`, `/etc/agt/repos.d/*.toml`) and user (`~/.config/agt/config.toml`, `~/.config/agt/repos.d/*.toml`) repositories with `agt repo list|add|remove|enable|disable`. Repositories resolve in ascending `priority` order (then `id`), support per-repo fallback URLs and `trust_dir`, and allow user overrides (including `enabled = false` to disable a system repository).
+- **Marketplace Search (`agt search`)**: Query enabled repositories (or an explicit `--repo <id>` / `--catalog <url|path>`) by free text, `kind:<kind>`, or `@<namespace>`.
+- **Verified Installation (`agt install`)**: Install agents by `<agent_id>`, `<agent_id>@<X.Y>`, or local `.agt` file. Remote/repository installs ALWAYS enforce byte-exact SHA-256 digests plus full offline X.509 certificate chains, CRLs, `revoked_keys`, and `certified` namespace policy (unsigned remote packages are strictly forbidden). Automatically hands off to `aegyce agent install` when an Aegyce OS runtime is present, or installs cleanly into a local managed directory (`~/.local/share/agt`). Local developer unsigned `.agt` archives can be trial-installed via `--allow-unsigned` after full structural and security guard checks (and local console administrator confirmation on Aegyce OS).
 - **Installed Inventory (`agt list`, `agt remove`)**: List installed agents (delegating to `aegyce agent list` on Aegyce OS or reading the local `registry.json` elsewhere) and remove locally managed standalone agents.
 - **Scaffold (`agt init`)**: Generate a spec-compliant `.agt` source directory ready to pack immediately.
 - **Deterministic Packaging (`agt pack`)**: Compile `META-INF/descriptor.pb` (stored uncompressed), compute `META-INF/manifest.json` (`tree_sha256` and `descriptor_sha256`), and enforce strict path, permission, binary, secret, and Python shebang guards.
@@ -45,22 +46,37 @@ cargo build --release --locked
 
 ## Quick Start
 
-### Search & Install from Marketplace
+### Manage Repositories (`agt repo`) & Install from Marketplace
 
 ```bash
-# 1. List available official agents
+# 1. Inspect configured repositories (/etc/agt/repos.d/*.toml and ~/.config/agt/repos.d/*.toml)
+agt repo list
+
+# 2. Add a custom repository with higher priority and a fallback mirror
+agt repo add corp https://agents.example.com/catalog.json \
+  --name "Corp Internal Agents" \
+  --priority 5 \
+  --fallback-url https://mirror.example.com/catalog.json \
+  --trust-dir /etc/agt/trust/corp
+
+# 3. Disable or re-enable a repository (user scope cleanly overrides system repos)
+agt repo disable official
+agt repo enable official
+
+# 4. List available agents across enabled repositories (or filter with --repo)
 agt search
+agt search kind:domain @aegyce --repo official
 
-# 2. Filter by kind or publisher namespace
-agt search kind:domain @aegyce
-
-# 3. Verify and install an official agent (auto-detects Aegyce OS runtime or installs to ~/.local/share/agt)
+# 5. Verify and install an official agent (auto-detects Aegyce OS runtime or installs to ~/.local/share/agt)
 agt install codecraft
 
-# 4. List installed agents
-agt list
+# 6. Trial-install a local unsigned developer .agt package
+#    (runs full ZIP, agent.toml, descriptor.pb, and security guardrails;
+#     on Aegyce OS, forwards --allow-unsigned and requires local console admin confirmation)
+agt install ./my-agent-1.0.agt --allow-unsigned
 
-# 5. Remove a locally managed standalone agent
+# 7. List installed agents and remove a locally managed standalone agent
+agt list
 agt remove codecraft --target local
 ```
 

@@ -15,17 +15,75 @@
 
 ---
 
+## 软件源配置文件
+
+`agt` 采用类DNF的分层配置体系（优先级由低到高）：
+
+1. **内置默认源（`official`）**：仅当系统与用户目录均未定义 `id = "official"` 时启用。主地址为 `https://aegyce.com/marketplace/catalog.json`，备选地址为 `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`，`priority = 10`。
+2. **系统级配置**：`/etc/agt/agt.toml` 与 `/etc/agt/repos.d/*.toml`（按文件名字典序加载；Aegyce OS出厂预置 `/etc/agt/agt.toml` 与 `/etc/agt/repos.d/official.toml`）。
+3. **用户级配置**：`${XDG_CONFIG_HOME:-~/.config}/agt/config.toml` 与 `${XDG_CONFIG_HOME:-~/.config}/agt/repos.d/*.toml`。同 `id` 的用户源会干净覆盖系统源，设置 `enabled = false` 可禁用对应系统源。
+4. **命令行覆盖**：`--catalog <URL_OR_PATH>`、`--repo <ID>`、`--trust-dir <DIR>` 与 `--target <TARGET>`。
+
+### 全局配置（`agt.toml` / `config.toml`）
+
+```toml
+default_target = "auto" # auto | aegyce | local
+timeout_secs = 60       # 1..=600
+strict_official_only = false
+trust_dir = "/etc/aegyce-runtime/publishers" # 可选
+```
+
+### 软件源定义（`repos.d/<id>.toml`）
+
+```toml
+id = "official" # [a-z0-9][a-z0-9._-]{0,63}
+name = "Aegyce Official Marketplace"
+enabled = true
+priority = 10   # 0..=9999，数值越小优先级越高
+urls = [
+  "https://aegyce.com/marketplace/catalog.json",
+  "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json",
+]
+trust_dir = "/etc/aegyce-runtime/publishers" # 可选，单源独立信任目录
+```
+
+远程地址仅允许无凭据HTTPS（`https://...`）；本地开发调试可使用本地 `catalog.json` 文件路径。
+
+---
+
+## `agt repo`
+
+管理用户级（`~/.config/agt/repos.d/`）或系统级（`--system`，`/etc/agt/repos.d/`）软件源配置。
+
+```bash
+agt repo list [--json]
+agt repo add <ID> <URL_OR_PATH> [--name <NAME>] [--priority <N>] [--trust-dir <DIR>] [--fallback-url <URL>]... [--system] [--json]
+agt repo remove <ID> [--system] [--json]
+agt repo enable <ID> [--system] [--json]
+agt repo disable <ID> [--system] [--json]
+```
+
+| 子命令 | 说明 |
+| --- | --- |
+| `list` | 按 `(priority, id)` 升序列出全部已解析软件源，展示启用状态、优先级、来源层级（`builtin`/`system`/`user`）、地址列表及可选 `trust_dir`。 |
+| `add` | 校验并原子写入 `repos.d/<id>.toml`（支持重复传入 `--fallback-url`）。 |
+| `remove` | 移除用户级（或 `--system` 系统级）`repos.d/` 中的软件源配置。 |
+| `enable` / `disable` | 启用或禁用软件源；用户级禁用系统源时自动写入用户覆盖配置，不改动 `/etc/agt`。 |
+
+---
+
 ## `agt install`
 
-从官方市场目录（`<agent_id>` 或 `<agent_id>@<X.Y>`）或本地 `.agt` 归档安装 Agent。
+从已启用软件源（`<agent_id>` 或 `<agent_id>@<X.Y>`）或本地 `.agt` 归档安装Agent。
 
 ```bash
 agt install <SPEC> \
   [--catalog <URL_OR_PATH>] \
+  [--repo <ID>] \
   [--trust-dir <DIR>] \
   [--target auto|aegyce|local] \
   [--dir <DIR>] \
-  [--allow-uncertified] \
+  [--allow-unsigned] \
   [--dry-run] \
   [--json]
 ```
@@ -33,32 +91,34 @@ agt install <SPEC> \
 | 参数 / 选项 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `<SPEC>` | 是 | — | `<agent_id>`、`<agent_id>@<X.Y>` 或本地 `.agt` 文件路径。 |
-| `--catalog <URL_OR_PATH>` | 否 | `https://aegyce.com/marketplace/catalog.json` | 无凭据 HTTPS 目录地址或本地 `catalog.json` 路径（未指定时主源不可达会自动回退至 `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`）。 |
-| `--trust-dir <DIR>` | 否 | 自动解析 | 显式信任目录（包含 `publishers.pem` 及可选 `revocations.pem`、`policy.json`），优先级高于 `/etc/aegyce-runtime/publishers/` 与编译内置官方根证书。 |
-| `--target <TARGET>` | 否 | `auto` | `auto` 自动检测本机 Aegyce OS 运行时（`AEGYCE_CLI_BIN` 或 `/run/aegyce-runtime-access-portal/login.sock` 与 `/usr/bin/aegyce`），检测到则移交 `aegyce agent install <abs.agt>`，否则安装至本地托管目录；`aegyce` 强制移交运行时；`local` 强制本地独立安装。 |
+| `--catalog <URL_OR_PATH>` | 否 | 已配置软件源 | 显式无凭据HTTPS目录地址或本地 `catalog.json` 路径（不可与 `--repo` 同时使用）。 |
+| `--repo <ID>` | 否 | 全部启用源 | 仅查询指定的已启用软件源ID，否则按 `(priority, id)` 升序依次查询与回退。 |
+| `--trust-dir <DIR>` | 否 | 自动解析 | 显式信任目录（包含 `publishers.pem` 及可选 `revocations.pem`、`policy.json`），优先级高于单源 `trust_dir`、全局 `trust_dir`、`/etc/aegyce-runtime/publishers/` 与编译内置官方根证书。 |
+| `--target <TARGET>` | 否 | 配置文件 `default_target`（默认 `auto`） | `auto` 自动检测本机Aegyce OS运行时（`AEGYCE_CLI_BIN` 或 `/run/aegyce-runtime-access-portal/login.sock` 与 `/usr/bin/aegyce`），检测到则移交 `aegyce agent install <abs.agt>`，否则安装至本地托管目录；`aegyce` 强制移交运行时；`local` 强制本地独立安装。 |
 | `--dir <DIR>` | 否 | `~/.local/share/agt` | 本地独立托管目录覆盖路径（解包至 `agents/<agent_id>/<version>/` 并原子更新 `registry.json`）。 |
-| `--allow-uncertified` | 否 | `false` | 仅在 `local` 模式下允许安装未签名或自签名的本地 `.agt` 文件（市场安装与已吊销证书不可绕过）。 |
-| `--dry-run` | 否 | `false` | 执行解析、下载、SHA-256 核验与信任链校验，但不写入磁盘也不调用 `aegyce`。 |
-| `--json` | 否 | `false` | 输出结构化 JSON（适用于本地模式或 `--dry-run`）。 |
+| `--allow-unsigned` | 否 | `false` | 允许在通过全部归档完整性与安全守卫校验后试装未签名或未认证的**本地** `.agt` 开发包。在 `aegyce` 模式下会自动向 `aegyce agent install` 透传 `--allow-unsigned`，并须由本机控制台管理员输入密码确认（严禁SSH远程批准）。远程源安装与已吊销证书永不放行。 |
+| `--dry-run` | 否 | `false` | 执行解析、下载、SHA-256核验与信任链校验，但不写入磁盘也不调用 `aegyce`。 |
+| `--json` | 否 | `false` | 输出结构化JSON（适用于本地模式或 `--dry-run`）。 |
 
-市场安装强制仅允许无凭据 HTTPS、严格限制下载大小（目录与信任文件 `<= 2 MiB`，归档 `<= 35 MiB`）、核对精确 SHA-256，并离线验证完整 RFC 5280 证书链、CRL 吊销列表、`revoked_keys` 与 `certified` 命名空间策略；网络拉取永远不会替换编译内置根证书。
+远程软件源安装始终强制仅允许无凭据HTTPS、严格限制下载大小（目录与信任文件 `<= 2 MiB`，归档 `<= 35 MiB`）、核对精确SHA-256，并离线验证完整RFC 5280证书链、CRL吊销列表、`revoked_keys` 与 `certified` 命名空间策略；网络拉取永远不会替换编译内置根证书，且严格禁止任何远程未签名包。
 
 ---
 
 ## `agt search`
 
-查询市场目录，并支持按文本、`kind:<类型>` 与 `@<命名空间>` 筛选。
+按 `(priority, id)` 升序查询已启用软件源（或显式 `--repo` / `--catalog`），支持按文本、`kind:<类型>` 与 `@<命名空间>` 筛选。
 
 ```bash
-agt search [QUERY...] [--catalog <URL_OR_PATH>] [--kind general|collaboration|domain] [--json]
+agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--kind general|collaboration|domain] [--json]
 ```
 
 | 参数 / 选项 | 必需 | 说明 |
 | --- | --- | --- |
 | `[QUERY...]` | 否 | 可选查询词（支持自由文本、`kind:<类型>` 与 `@<命名空间>`）。 |
-| `--catalog <URL_OR_PATH>` | 否 | 无凭据 HTTPS 目录地址或本地 `catalog.json` 路径。 |
-| `--kind <KIND>` | 否 | 按 Agent 类型筛选（`general`、`collaboration` 或 `domain`）。 |
-| `--json` | 否 | 输出结构化 JSON（`{"catalog": "...", "count": N, "agents": [...]}`）。 |
+| `--catalog <URL_OR_PATH>` | 否 | 显式无凭据HTTPS目录地址或本地 `catalog.json` 路径。 |
+| `--repo <ID>` | 否 | 仅检索指定已启用软件源ID。 |
+| `--kind <KIND>` | 否 | 按Agent类型筛选（`general`、`collaboration` 或 `domain`）。 |
+| `--json` | 否 | 输出结构化JSON（`{"catalog": "...", "repos": [...], "count": N, "agents": [...]}`）。 |
 
 ---
 

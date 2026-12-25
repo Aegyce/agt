@@ -2,6 +2,7 @@
 //! and local standalone agent registry management.
 
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{self, Read, Write},
@@ -26,6 +27,10 @@ use crate::{
     digest,
     guard::bounded_read,
     invalid,
+    repo::{
+        ConfigPaths, DEFAULT_TIMEOUT_SECS, RepoConfig, ResolvedConfig, load_resolved_config,
+        select_repositories,
+    },
     spec::{
         agent_id as valid_agent_id, identifier as valid_namespace, is_sha256_hex, parse_version,
     },
@@ -168,6 +173,8 @@ pub struct CatalogAgent {
     pub license: String,
     #[serde(default)]
     pub summary: LocalizedSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 impl CatalogAgent {
@@ -265,10 +272,11 @@ pub enum InstallSpec {
 pub struct InstallOptions {
     pub spec: String,
     pub catalog: Option<String>,
+    pub repo: Option<String>,
     pub trust_dir: Option<PathBuf>,
-    pub target: InstallTarget,
+    pub target: Option<InstallTarget>,
     pub dir: Option<PathBuf>,
-    pub allow_uncertified: bool,
+    pub allow_unsigned: bool,
     pub dry_run: bool,
 }
 
@@ -279,6 +287,8 @@ pub struct InstallReport {
     pub dry_run: bool,
     pub target: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub agent_id: String,
     pub display_name: String,
     pub kind: String,
@@ -294,6 +304,8 @@ pub struct InstallReport {
     pub install_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aegyce_bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_command: Option<Vec<String>>,
 }
 
 /// Outcome returned by [`install_agent`].
@@ -346,6 +358,8 @@ pub struct InstalledAgentRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchReport {
     pub catalog: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
     pub count: usize,
     pub agents: Vec<CatalogAgent>,
 }
@@ -433,7 +447,8 @@ fn resolve_safe_local_child(base: &Path, relative: &str) -> Result<PathBuf, Pack
     Ok(base.join(rel))
 }
 
-fn build_https_agent() -> Agent {
+fn build_https_agent(timeout_secs: u64) -> Agent {
+    let connect_secs = timeout_secs.clamp(1, 15);
     #[allow(deprecated)]
     let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = TlsConfig::builder()
@@ -447,8 +462,8 @@ fn build_https_agent() -> Agent {
         .max_redirects_will_error(false)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
         .user_agent(format!("agt/{AGT_VERSION}"))
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(60)))
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
         .tls_config(tls)
         .build()
         .new_agent()
@@ -456,8 +471,17 @@ fn build_https_agent() -> Agent {
 
 /// Fetches a remote credential-free HTTPS resource with strict redirect validation and size cap.
 pub fn fetch_https_bounded(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, PackageError> {
+    fetch_https_bounded_with_timeout(raw_url, max_bytes, DEFAULT_TIMEOUT_SECS)
+}
+
+/// Fetches a remote credential-free HTTPS resource using an explicit global timeout in seconds.
+pub fn fetch_https_bounded_with_timeout(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, PackageError> {
     let mut current_url = validate_remote_https_url(raw_url)?;
-    let agent = build_https_agent();
+    let agent = build_https_agent(timeout_secs);
 
     for hop in 0..=MAX_REDIRECTS {
         let response = agent
@@ -564,27 +588,48 @@ pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
 /// Loads a marketplace catalog from an explicit URL/path or default primary + fallback URLs.
 pub fn load_catalog(catalog_override: Option<&str>) -> Result<LoadedCatalog, PackageError> {
     if let Some(source) = catalog_override {
-        return load_single_catalog(source);
+        return load_single_catalog_with_timeout(source, DEFAULT_TIMEOUT_SECS);
     }
-    match load_single_catalog(DEFAULT_CATALOG_URL) {
-        Ok(loaded) => Ok(loaded),
-        Err(primary_err) => {
-            eprintln!(
-                "agt: primary catalog unavailable ({primary_err}); falling back to {FALLBACK_CATALOG_URL}"
-            );
-            load_single_catalog(FALLBACK_CATALOG_URL).map_err(|fallback_err| {
-                invalid(format!(
-                    "failed to load marketplace catalog from primary ({primary_err}) and fallback ({fallback_err})"
-                ))
-            })
-        }
-    }
+    load_repo_catalog(&RepoConfig::builtin_official(), DEFAULT_TIMEOUT_SECS)
 }
 
-fn load_single_catalog(source: &str) -> Result<LoadedCatalog, PackageError> {
+/// Loads a catalog from a configured repository by trying its `urls` in order.
+pub fn load_repo_catalog(
+    repo: &RepoConfig,
+    timeout_secs: u64,
+) -> Result<LoadedCatalog, PackageError> {
+    let mut errors = Vec::new();
+    for (idx, url) in repo.urls.iter().enumerate() {
+        match load_single_catalog_with_timeout(url, timeout_secs) {
+            Ok(loaded) => return Ok(loaded),
+            Err(err) => {
+                if idx + 1 < repo.urls.len() {
+                    eprintln!(
+                        "agt: repo '{}' URL '{}' unavailable ({err}); trying fallback '{}'",
+                        repo.id,
+                        url,
+                        repo.urls[idx + 1]
+                    );
+                }
+                errors.push(format!("{url}: {err}"));
+            }
+        }
+    }
+    Err(invalid(format!(
+        "failed to load catalog for repository '{}' ({})",
+        repo.id,
+        errors.join("; ")
+    )))
+}
+
+fn load_single_catalog_with_timeout(
+    source: &str,
+    timeout_secs: u64,
+) -> Result<LoadedCatalog, PackageError> {
     let (origin, source_display, bytes) = if source.starts_with("https://") {
         let url = validate_remote_https_url(source)?;
-        let bytes = fetch_https_bounded(url.as_str(), MAX_CATALOG_BYTES)?;
+        let bytes =
+            fetch_https_bounded_with_timeout(url.as_str(), MAX_CATALOG_BYTES, timeout_secs)?;
         (
             CatalogOrigin::Remote(url.to_string()),
             url.to_string(),
@@ -709,9 +754,73 @@ pub fn search_catalog(
 
     SearchReport {
         catalog: loaded.source_display.clone(),
+        repos: Vec::new(),
         count: agents.len(),
         agents,
     }
+}
+
+/// Searches enabled repositories in ascending `(priority, id)` order (or an explicit `--catalog`).
+pub fn search_repositories(
+    paths: &ConfigPaths,
+    query: Option<&str>,
+    kind_filter: Option<&str>,
+    catalog_override: Option<&str>,
+    repo_filter: Option<&str>,
+) -> Result<SearchReport, PackageError> {
+    if catalog_override.is_some() && repo_filter.is_some() {
+        return Err(invalid("--catalog and --repo cannot be combined"));
+    }
+    let resolved = load_resolved_config(paths)?;
+    if let Some(source) = catalog_override {
+        let loaded = load_single_catalog_with_timeout(source, resolved.config.timeout_secs)?;
+        return Ok(search_catalog(&loaded, query, kind_filter));
+    }
+
+    let selected = select_repositories(&resolved, repo_filter)?;
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut combined_agents = Vec::new();
+    let mut queried_repos = Vec::new();
+    let mut catalog_displays = Vec::new();
+    let mut failures = Vec::new();
+
+    for repo in selected {
+        match load_repo_catalog(repo, resolved.config.timeout_secs) {
+            Ok(loaded) => {
+                queried_repos.push(repo.id.clone());
+                catalog_displays.push(loaded.source_display.clone());
+                let partial = search_catalog(&loaded, query, kind_filter);
+                for mut agent in partial.agents {
+                    let key = (agent.agent_id.clone(), agent.version.clone());
+                    if seen.insert(key) {
+                        agent.repo = Some(repo.id.clone());
+                        combined_agents.push(agent);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "agt: warning: skipping unavailable repository '{}': {err}",
+                    repo.id
+                );
+                failures.push(format!("{}: {err}", repo.id));
+            }
+        }
+    }
+
+    if queried_repos.is_empty() {
+        return Err(invalid(format!(
+            "failed to query any enabled repository ({})",
+            failures.join("; ")
+        )));
+    }
+
+    Ok(SearchReport {
+        catalog: catalog_displays.join(", "),
+        repos: queried_repos,
+        count: combined_agents.len(),
+        agents: combined_agents,
+    })
 }
 
 /// Detects an active Aegyce OS runtime CLI binary via `AEGYCE_CLI_BIN` or system portal socket.
@@ -819,7 +928,7 @@ fn cache_trust_file(cache_dir: &Path, name: &str, bytes: &[u8]) {
 }
 
 /// Resolves trust materials following strict priority:
-/// 1. Explicit `--trust-dir`
+/// 1. Explicit `--trust-dir` (or per-repo / global `trust_dir`)
 /// 2. System `/etc/aegyce-runtime/publishers/` (if readable)
 /// 3. Compiled-in `official_root.pem` + sibling `trust/` (local catalog) or
 ///    remote `revocations.pem` & `policy.json` cached in `~/.config/agt/trust/`.
@@ -829,6 +938,20 @@ pub fn resolve_trust_store(
     trust_dir: Option<&Path>,
     catalog: Option<&LoadedCatalog>,
     require_revocation_and_policy: bool,
+) -> Result<TrustStore, PackageError> {
+    resolve_trust_store_with_timeout(
+        trust_dir,
+        catalog,
+        require_revocation_and_policy,
+        DEFAULT_TIMEOUT_SECS,
+    )
+}
+
+fn resolve_trust_store_with_timeout(
+    trust_dir: Option<&Path>,
+    catalog: Option<&LoadedCatalog>,
+    require_revocation_and_policy: bool,
+    timeout_secs: u64,
 ) -> Result<TrustStore, PackageError> {
     if let Some(dir) = trust_dir {
         return TrustStore::from_dir(dir);
@@ -891,11 +1014,15 @@ pub fn resolve_trust_store(
     // Remote fetch with safe local cache fallback (never touches anchors_pem).
     let cache_dir = default_trust_cache_dir();
 
-    let revocations_pem = match fetch_https_bounded(DEFAULT_TRUST_REVOCATIONS_URL, MAX_TRUST_BYTES)
-        .and_then(|bytes| {
-            validate_crl_pem(&bytes)?;
-            Ok(bytes)
-        }) {
+    let revocations_pem = match fetch_https_bounded_with_timeout(
+        DEFAULT_TRUST_REVOCATIONS_URL,
+        MAX_TRUST_BYTES,
+        timeout_secs,
+    )
+    .and_then(|bytes| {
+        validate_crl_pem(&bytes)?;
+        Ok(bytes)
+    }) {
         Ok(bytes) => {
             if let Some(ref dir) = cache_dir {
                 cache_trust_file(dir, "revocations.pem", &bytes);
@@ -920,34 +1047,38 @@ pub fn resolve_trust_store(
         }
     };
 
-    let policy =
-        match fetch_https_bounded(DEFAULT_TRUST_POLICY_URL, MAX_TRUST_BYTES).and_then(|bytes| {
-            let parsed = parse_policy_json(&bytes)?;
-            Ok((bytes, parsed))
-        }) {
-            Ok((bytes, parsed)) => {
-                if let Some(ref dir) = cache_dir {
-                    cache_trust_file(dir, "policy.json", &bytes);
-                }
-                Some(parsed)
+    let policy = match fetch_https_bounded_with_timeout(
+        DEFAULT_TRUST_POLICY_URL,
+        MAX_TRUST_BYTES,
+        timeout_secs,
+    )
+    .and_then(|bytes| {
+        let parsed = parse_policy_json(&bytes)?;
+        Ok((bytes, parsed))
+    }) {
+        Ok((bytes, parsed)) => {
+            if let Some(ref dir) = cache_dir {
+                cache_trust_file(dir, "policy.json", &bytes);
             }
-            Err(fetch_err) => {
-                let cached = cache_dir
-                    .as_deref()
-                    .and_then(|dir| {
-                        read_optional_regular(&dir.join("policy.json"), MAX_TRUST_BYTES)
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|bytes| parse_policy_json(&bytes).ok());
-                if cached.is_none() && require_revocation_and_policy {
-                    return Err(invalid(format!(
-                        "failed to fetch policy.json and no valid cache exists: {fetch_err}"
-                    )));
-                }
-                cached
+            Some(parsed)
+        }
+        Err(fetch_err) => {
+            let cached = cache_dir
+                .as_deref()
+                .and_then(|dir| {
+                    read_optional_regular(&dir.join("policy.json"), MAX_TRUST_BYTES)
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|bytes| parse_policy_json(&bytes).ok());
+            if cached.is_none() && require_revocation_and_policy {
+                return Err(invalid(format!(
+                    "failed to fetch policy.json and no valid cache exists: {fetch_err}"
+                )));
             }
-        };
+            cached
+        }
+    };
 
     Ok(TrustStore {
         anchors_pem,
@@ -956,47 +1087,124 @@ pub fn resolve_trust_store(
     })
 }
 
-/// Installs an agent from the marketplace catalog or a local `.agt` file.
+/// Installs an agent from configured repositories or a local `.agt` file.
 pub fn install_agent(options: &InstallOptions) -> Result<InstallOutcome, PackageError> {
+    install_agent_with_paths(options, &ConfigPaths::from_env())
+}
+
+/// Installs an agent using explicit configuration root paths.
+pub fn install_agent_with_paths(
+    options: &InstallOptions,
+    paths: &ConfigPaths,
+) -> Result<InstallOutcome, PackageError> {
+    if options.catalog.is_some() && options.repo.is_some() {
+        return Err(invalid("--catalog and --repo cannot be combined"));
+    }
+    let resolved = load_resolved_config(paths)?;
     let spec = parse_install_spec(&options.spec)?;
-    let target_bin = resolve_target_bin(options.target)?;
+    let effective_target = options.target.unwrap_or(resolved.config.default_target);
+    let target_bin = resolve_target_bin(effective_target)?;
 
     match spec {
         InstallSpec::Marketplace { agent_id, version } => install_from_marketplace(
             options,
+            &resolved,
             &agent_id,
             version.as_deref(),
             target_bin.as_deref(),
         ),
         InstallSpec::LocalFile(path) => {
-            install_from_local_file(options, &path, target_bin.as_deref())
+            install_from_local_file(options, &resolved, &path, target_bin.as_deref())
         }
     }
 }
 
+fn find_catalog_match<'a>(
+    catalog: &'a Catalog,
+    agent_id: &str,
+    requested_version: Option<&str>,
+) -> Option<&'a CatalogAgent> {
+    catalog
+        .agents
+        .iter()
+        .find(|a| a.agent_id == agent_id && requested_version.is_none_or(|ver| a.version == ver))
+}
+
 fn install_from_marketplace(
     options: &InstallOptions,
+    resolved: &ResolvedConfig,
     agent_id: &str,
     requested_version: Option<&str>,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
-    let loaded = load_catalog(options.catalog.as_deref())?;
-    let entry = loaded
-        .catalog
-        .agents
-        .iter()
-        .find(|a| a.agent_id == agent_id && requested_version.is_none_or(|ver| a.version == ver))
-        .ok_or_else(|| match requested_version {
-            Some(ver) => invalid(format!(
-                "agent '{agent_id}@{ver}' not found in marketplace catalog"
-            )),
-            None => invalid(format!(
-                "agent '{agent_id}' not found in marketplace catalog"
-            )),
-        })?;
+    let timeout_secs = resolved.config.timeout_secs;
+    let (loaded, repo_id, repo_trust_dir) = if let Some(catalog_source) = options.catalog.as_deref()
+    {
+        let loaded = load_single_catalog_with_timeout(catalog_source, timeout_secs)?;
+        if find_catalog_match(&loaded.catalog, agent_id, requested_version).is_none() {
+            return Err(match requested_version {
+                Some(ver) => invalid(format!(
+                    "agent '{agent_id}@{ver}' not found in marketplace catalog"
+                )),
+                None => invalid(format!(
+                    "agent '{agent_id}' not found in marketplace catalog"
+                )),
+            });
+        }
+        (loaded, None, None)
+    } else {
+        let selected = select_repositories(resolved, options.repo.as_deref())?;
+        let mut failures = Vec::new();
+        let mut reachable = 0usize;
+        let mut matched = None;
+        for repo in selected {
+            match load_repo_catalog(repo, timeout_secs) {
+                Ok(loaded) => {
+                    reachable += 1;
+                    if find_catalog_match(&loaded.catalog, agent_id, requested_version).is_some() {
+                        matched = Some((loaded, Some(repo.id.clone()), repo.trust_dir.clone()));
+                        break;
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "agt: warning: repository '{}' unavailable ({err}); trying next repository",
+                        repo.id
+                    );
+                    failures.push(format!("{}: {err}", repo.id));
+                }
+            }
+        }
+        match matched {
+            Some(found) => found,
+            None if reachable == 0 => {
+                return Err(invalid(format!(
+                    "failed to query any enabled repository ({})",
+                    failures.join("; ")
+                )));
+            }
+            None => {
+                return Err(match requested_version {
+                    Some(ver) => invalid(format!(
+                        "agent '{agent_id}@{ver}' not found in any enabled repository"
+                    )),
+                    None => invalid(format!(
+                        "agent '{agent_id}' not found in any enabled repository"
+                    )),
+                });
+            }
+        }
+    };
+
+    let entry = find_catalog_match(&loaded.catalog, agent_id, requested_version)
+        .expect("matched catalog entry must exist");
 
     let bytes = match entry.resolve_asset(&loaded.origin)? {
-        AssetSource::Https(url) => fetch_https_bounded(url.as_str(), MAX_DOWNLOAD_ARCHIVE_BYTES)?,
+        AssetSource::Https(url) => fetch_https_bounded_with_timeout(
+            url.as_str(),
+            MAX_DOWNLOAD_ARCHIVE_BYTES,
+            timeout_secs,
+        )?,
         AssetSource::LocalFile(path) => bounded_read(&path, MAX_DOWNLOAD_ARCHIVE_BYTES)?,
     };
 
@@ -1036,14 +1244,21 @@ fn install_from_marketplace(
             archive.manifest.agent_source_id, entry.agent_source_id
         )));
     }
+    // Remote/catalog installs MUST ALWAYS be signed and verified against trusted roots.
     if !archive.is_signed() {
         return Err(invalid(format!(
-            "marketplace package '{}' is unsigned and cannot be installed",
+            "remote/catalog package '{}' is unsigned and cannot be installed (unsigned packages are only allowed for local .agt files with --allow-unsigned)",
             entry.agent_id
         )));
     }
 
-    let trust_store = resolve_trust_store(options.trust_dir.as_deref(), Some(&loaded), true)?;
+    let effective_trust_dir = options
+        .trust_dir
+        .as_deref()
+        .or(repo_trust_dir.as_deref())
+        .or(resolved.config.trust_dir.as_deref());
+    let trust_store =
+        resolve_trust_store_with_timeout(effective_trust_dir, Some(&loaded), true, timeout_secs)?;
     let verification = verify_archive_signature(&archive, Some(&trust_store))?;
     if !verification.trust_verified || !verification.certified_namespace {
         return Err(invalid(format!(
@@ -1058,6 +1273,7 @@ fn install_from_marketplace(
         &actual_sha256,
         verification,
         "marketplace",
+        repo_id,
         None,
         target_bin,
     )
@@ -1065,80 +1281,70 @@ fn install_from_marketplace(
 
 fn install_from_local_file(
     options: &InstallOptions,
+    resolved: &ResolvedConfig,
     path: &Path,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
     let bytes = bounded_read(path, MAX_ARCHIVE)?;
     let actual_sha256 = digest(&bytes);
+    // Always run full archive verification: ZIP reproducibility, agent.toml schema + 1.0 + Python shebang,
+    // descriptor.pb byte-for-byte equivalence, and full guard.rs security checks.
     let archive = Archive::parse(&bytes)?;
     let canonical_source = fs::canonicalize(path)?;
+    let effective_trust_dir = options
+        .trust_dir
+        .as_deref()
+        .or(resolved.config.trust_dir.as_deref());
+    let timeout_secs = resolved.config.timeout_secs;
 
-    let verification = if let Some(trust_dir) = options.trust_dir.as_deref() {
-        if !archive.is_signed() {
-            return Err(invalid(
-                "package is unsigned; cannot verify against --trust-dir",
-            ));
-        }
-        let store = TrustStore::from_dir(trust_dir)?;
-        let outcome = verify_archive_signature(&archive, Some(&store))?;
-        if target_bin.is_none() && !outcome.certified_namespace && !options.allow_uncertified {
-            return Err(invalid(format!(
-                "publisher namespace '{}' is not certified; pass --allow-uncertified to install locally",
-                archive.manifest.source.namespace
-            )));
-        }
-        outcome
-    } else if archive.is_signed() {
+    let verification = if archive.is_signed() {
         // Always verify detached CMS mathematical signature first.
         verify_archive_signature(&archive, None)?;
-        if target_bin.is_some() {
-            // Best-effort trust check when handing off to Aegyce OS: reject revoked keys,
-            // while allowing uncertified/unknown-CA packages to reach AccessService + PAM L2 admission.
-            match resolve_trust_store(None, None, false)
+        let trust_check = if let Some(trust_dir) = effective_trust_dir {
+            TrustStore::from_dir(trust_dir)
                 .and_then(|store| verify_archive_signature(&archive, Some(&store)))
-            {
-                Ok(outcome) => outcome,
-                Err(err) if is_revocation_error(&err) => return Err(err),
-                Err(_) => TrustVerification {
+        } else {
+            resolve_trust_store_with_timeout(None, None, false, timeout_secs)
+                .and_then(|store| verify_archive_signature(&archive, Some(&store)))
+        };
+        match trust_check {
+            Ok(outcome) if outcome.trust_verified && outcome.certified_namespace => outcome,
+            Ok(outcome) => {
+                if !options.allow_unsigned {
+                    return Err(uncertified_local_hint(
+                        &archive.descriptor_pb().agent_id,
+                        &format!(
+                            "publisher namespace '{}' is not certified",
+                            archive.manifest.source.namespace
+                        ),
+                        target_bin.is_some(),
+                    ));
+                }
+                outcome
+            }
+            Err(err) if is_revocation_error(&err) => return Err(err),
+            Err(err) if options.trust_dir.is_some() && !options.allow_unsigned => return Err(err),
+            Err(_) => {
+                if !options.allow_unsigned {
+                    return Err(uncertified_local_hint(
+                        &archive.descriptor_pb().agent_id,
+                        "package signature is not trusted by official publisher roots",
+                        target_bin.is_some(),
+                    ));
+                }
+                TrustVerification {
                     trust_verified: false,
                     certified_namespace: false,
-                },
-            }
-        } else {
-            // Local mode: verify against resolved trust roots; reject revocations unconditionally,
-            // and require --allow-uncertified if untrusted or uncertified.
-            match resolve_trust_store(None, None, false)
-                .and_then(|store| verify_archive_signature(&archive, Some(&store)))
-            {
-                Ok(outcome) if outcome.trust_verified && outcome.certified_namespace => outcome,
-                Ok(outcome) => {
-                    if !options.allow_uncertified {
-                        return Err(invalid(format!(
-                            "publisher namespace '{}' is not certified; pass --allow-uncertified to install locally",
-                            archive.manifest.source.namespace
-                        )));
-                    }
-                    outcome
-                }
-                Err(err) if is_revocation_error(&err) => return Err(err),
-                Err(_) => {
-                    if !options.allow_uncertified {
-                        return Err(invalid(
-                            "package signature is not trusted by official publisher roots; pass --allow-uncertified to install locally",
-                        ));
-                    }
-                    TrustVerification {
-                        trust_verified: false,
-                        certified_namespace: false,
-                    }
                 }
             }
         }
     } else {
-        // Unsigned local .agt
-        if target_bin.is_none() && !options.allow_uncertified {
-            return Err(invalid(
-                "package is unsigned/uncertified; pass --allow-uncertified to install locally",
+        // Unsigned local developer .agt package
+        if !options.allow_unsigned {
+            return Err(uncertified_local_hint(
+                &archive.descriptor_pb().agent_id,
+                "package is unsigned",
+                target_bin.is_some(),
             ));
         }
         TrustVerification {
@@ -1153,9 +1359,22 @@ fn install_from_local_file(
         &actual_sha256,
         verification,
         "local-file",
+        None,
         Some(&canonical_source),
         target_bin,
     )
+}
+
+fn uncertified_local_hint(agent_id: &str, reason: &str, aegyce_target: bool) -> PackageError {
+    if aegyce_target {
+        invalid(format!(
+            "local package '{agent_id}' cannot be installed without explicit opt-in ({reason}); pass --allow-unsigned to trial-install on Aegyce OS (requires local console administrator confirmation)"
+        ))
+    } else {
+        invalid(format!(
+            "local package '{agent_id}' cannot be installed without explicit opt-in ({reason}); pass --allow-unsigned to install locally"
+        ))
+    }
 }
 
 fn is_revocation_error(err: &PackageError) -> bool {
@@ -1170,16 +1389,33 @@ fn finish_install(
     sha256: &str,
     verification: TrustVerification,
     source_kind: &str,
+    repo_id: Option<String>,
     existing_local_path: Option<&Path>,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
     let pb = archive.descriptor_pb();
     if let Some(aegyce_bin) = target_bin {
+        let forward_allow_unsigned = source_kind == "local-file"
+            && options.allow_unsigned
+            && (!archive.is_signed() || !verification.certified_namespace);
+        let preview_path = existing_local_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("<staged:{}-{}.agt>", pb.agent_id, pb.agent_version));
+        let mut handoff_cmd = vec![
+            aegyce_bin.display().to_string(),
+            "agent".to_owned(),
+            "install".to_owned(),
+            preview_path,
+        ];
+        if forward_allow_unsigned {
+            handoff_cmd.push("--allow-unsigned".to_owned());
+        }
         let report = InstallReport {
             installed: !options.dry_run,
             dry_run: options.dry_run,
             target: "aegyce".to_owned(),
             source: source_kind.to_owned(),
+            repo: repo_id,
             agent_id: pb.agent_id.clone(),
             display_name: pb.name.clone(),
             kind: pb.kind.clone(),
@@ -1193,11 +1429,17 @@ fn finish_install(
             certified_namespace: verification.certified_namespace,
             install_path: None,
             aegyce_bin: Some(aegyce_bin.display().to_string()),
+            handoff_command: Some(handoff_cmd),
         };
         if options.dry_run {
             return Ok(InstallOutcome::Report(report));
         }
-        handoff_to_aegyce_install(aegyce_bin, archive, existing_local_path)?;
+        handoff_to_aegyce_install(
+            aegyce_bin,
+            archive,
+            existing_local_path,
+            forward_allow_unsigned,
+        )?;
         return Ok(InstallOutcome::DelegatedToAegyce(report));
     }
 
@@ -1212,6 +1454,7 @@ fn finish_install(
         dry_run: options.dry_run,
         target: "local".to_owned(),
         source: source_kind.to_owned(),
+        repo: repo_id,
         agent_id: pb.agent_id.clone(),
         display_name: pb.name.clone(),
         kind: pb.kind.clone(),
@@ -1225,6 +1468,7 @@ fn finish_install(
         certified_namespace: verification.certified_namespace,
         install_path: Some(version_dir.display().to_string()),
         aegyce_bin: None,
+        handoff_command: None,
     };
 
     if options.dry_run {
@@ -1239,6 +1483,7 @@ fn handoff_to_aegyce_install(
     aegyce_bin: &Path,
     archive: &Archive,
     existing_local_path: Option<&Path>,
+    allow_unsigned: bool,
 ) -> Result<(), PackageError> {
     let mut temp_guard = None;
     let abs_path = if let Some(local) = existing_local_path {
@@ -1261,9 +1506,12 @@ fn handoff_to_aegyce_install(
         canonical
     };
 
-    let status = Command::new(aegyce_bin)
-        .args(["agent", "install"])
-        .arg(&abs_path)
+    let mut cmd = Command::new(aegyce_bin);
+    cmd.args(["agent", "install"]).arg(&abs_path);
+    if allow_unsigned {
+        cmd.arg("--allow-unsigned");
+    }
+    let status = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1359,11 +1607,19 @@ fn install_into_local_dir(
 
 /// Lists installed agents, delegating to `aegyce agent list [--json]` when Aegyce runtime is active.
 pub fn list_agents(
-    target: InstallTarget,
+    target: Option<InstallTarget>,
     dir: Option<&Path>,
     json: bool,
 ) -> Result<Option<ListReport>, PackageError> {
-    if let Some(aegyce_bin) = resolve_target_bin(target)? {
+    let effective_target = match target {
+        Some(t) => t,
+        None => {
+            load_resolved_config(&ConfigPaths::from_env())?
+                .config
+                .default_target
+        }
+    };
+    if let Some(aegyce_bin) = resolve_target_bin(effective_target)? {
         let mut cmd = Command::new(&aegyce_bin);
         cmd.args(["agent", "list"]);
         if json {
@@ -1397,13 +1653,21 @@ pub fn list_agents(
 /// Removes a locally installed agent or reports OS governance policy in Aegyce runtime mode.
 pub fn remove_agent(
     agent_id: &str,
-    target: InstallTarget,
+    target: Option<InstallTarget>,
     dir: Option<&Path>,
 ) -> Result<RemoveReport, PackageError> {
     if !valid_agent_id(agent_id) {
         return Err(invalid(format!("invalid agent_id '{agent_id}'")));
     }
-    if resolve_target_bin(target)?.is_some() {
+    let effective_target = match target {
+        Some(t) => t,
+        None => {
+            load_resolved_config(&ConfigPaths::from_env())?
+                .config
+                .default_target
+        }
+    };
+    if resolve_target_bin(effective_target)?.is_some() {
         return Err(invalid(
             "system-managed agents on Aegyce OS are governed via `aegyce` (`/agents`) to preserve OS immutability and audit boundaries; pass `--target local` to manage local standalone installations",
         ));

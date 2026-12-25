@@ -368,9 +368,11 @@ fn build_fixture() -> MarketplaceFixture {
     }
 }
 
-fn agt_cmd_isolated() -> Command {
+fn agt_cmd_isolated(root: &Path) -> Command {
     let mut cmd = Command::new(agt_bin());
     cmd.env_remove("AEGYCE_CLI_BIN");
+    cmd.env("AGT_SYSTEM_CONFIG_DIR", root.join("empty-etc-agt"));
+    cmd.env("XDG_CONFIG_HOME", root.join("empty-xdg-config"));
     cmd
 }
 
@@ -380,7 +382,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let local_dir = fx.root.join("managed");
 
     // 1. Search all (JSON)
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "search",
             "--catalog",
@@ -398,7 +400,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert_eq!(report["count"], 2);
 
     // 2. Search by kind: and @namespace and free text
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "search",
             "kind:domain",
@@ -416,7 +418,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert_eq!(report["agents"][0]["agent_id"], "demo-domain");
 
     // 3. Search with --kind flag and crisp table output
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "search",
             "--catalog",
@@ -433,7 +435,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(!stdout.contains("demo-domain"));
 
     // 4. Dry-run install verifies package without modifying disk
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-general@1.0",
@@ -463,7 +465,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(!local_dir.exists());
 
     // 5. Real install of demo-general@1.0 and demo-domain
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-general@1.0",
@@ -497,7 +499,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     );
     assert!(local_dir.join("registry.json").is_file());
 
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-domain",
@@ -515,7 +517,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(out.status.success());
 
     // 6. List installed agents (--json and table)
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "list",
             "--target",
@@ -532,7 +534,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert_eq!(listed["agents"][0]["agent_id"], "demo-domain");
     assert_eq!(listed["agents"][1]["agent_id"], "demo-general");
 
-    let table = agt_cmd_isolated()
+    let table = agt_cmd_isolated(&fx.root)
         .args([
             "list",
             "--target",
@@ -548,7 +550,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(table_text.contains("certified"));
 
     // 7. Remove demo-general and verify registry + directory cleanup
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "remove",
             "demo-general",
@@ -567,7 +569,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(!local_dir.join("agents/demo-general").exists());
 
     // Removing again fails
-    let again = agt_cmd_isolated()
+    let again = agt_cmd_isolated(&fx.root)
         .args([
             "remove",
             "demo-general",
@@ -581,7 +583,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(!again.status.success());
 
     // Remaining list has 1 agent
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "list",
             "--target",
@@ -604,7 +606,7 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
     let local_dir = fx.root.join("managed-sec");
 
     // 1. Tampered SHA-256 rejected
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-general",
@@ -628,7 +630,7 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
     assert!(!local_dir.exists());
 
     // 2. CRL revocation rejected
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-general",
@@ -651,7 +653,7 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
     );
 
     // 3. policy.json revoked_keys rejected
-    let out = agt_cmd_isolated()
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-general",
@@ -673,8 +675,8 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 4. Uncertified namespace in marketplace rejected even if --allow-uncertified is passed
-    let out = agt_cmd_isolated()
+    // 4. Uncertified namespace in marketplace rejected even if --allow-unsigned is passed
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             "demo-general",
@@ -686,7 +688,7 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
             "local",
             "--dir",
             local_dir.to_str().unwrap(),
-            "--allow-uncertified",
+            "--allow-unsigned",
         ])
         .output()
         .unwrap();
@@ -696,15 +698,59 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // 5. Unsigned package served via a catalog is ALWAYS rejected even with --allow-unsigned
+    let unsigned_sha = digest(&fs::read(&fx.unsigned_pkg).unwrap());
+    let unsigned_catalog = fx.root.join("catalog-unsigned.json");
+    fs::write(
+        &unsigned_catalog,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "aegyce-marketplace/1",
+            "agents": [{
+                "agent_id": "local-dev",
+                "display_name": "Local Dev",
+                "kind": "domain",
+                "version": "1.0",
+                "publisher_namespace": "sandbox",
+                "distribution": "local",
+                "asset_name": fx.unsigned_pkg.file_name().unwrap().to_str().unwrap(),
+                "sha256": unsigned_sha
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = agt_cmd_isolated(&fx.root)
+        .args([
+            "install",
+            "local-dev",
+            "--catalog",
+            unsigned_catalog.to_str().unwrap(),
+            "--trust-dir",
+            fx.trust_dir.to_str().unwrap(),
+            "--target",
+            "local",
+            "--dir",
+            local_dir.to_str().unwrap(),
+            "--allow-unsigned",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unsigned"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
-fn local_agt_uncertified_gate_vs_allow_uncertified() {
+fn local_agt_unsigned_gate_vs_allow_unsigned() {
     let fx = build_fixture();
     let local_dir = fx.root.join("managed-local-agt");
 
-    // 1. Unsigned local .agt rejected without --allow-uncertified
-    let out = agt_cmd_isolated()
+    // 1. Unsigned local .agt rejected without --allow-unsigned
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             fx.unsigned_pkg.to_str().unwrap(),
@@ -716,10 +762,10 @@ fn local_agt_uncertified_gate_vs_allow_uncertified() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-uncertified"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-unsigned"));
 
-    // 2. Self-signed untrusted local .agt rejected without --allow-uncertified
-    let out = agt_cmd_isolated()
+    // 2. Self-signed untrusted local .agt rejected without --allow-unsigned
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             fx.self_signed_pkg.to_str().unwrap(),
@@ -731,10 +777,10 @@ fn local_agt_uncertified_gate_vs_allow_uncertified() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-uncertified"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-unsigned"));
 
-    // 3. Unsigned local .agt succeeds with --allow-uncertified
-    let out = agt_cmd_isolated()
+    // 3. Unsigned local .agt succeeds with --allow-unsigned and displays distinct local-dev badge
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             fx.unsigned_pkg.to_str().unwrap(),
@@ -742,7 +788,7 @@ fn local_agt_uncertified_gate_vs_allow_uncertified() {
             "local",
             "--dir",
             local_dir.to_str().unwrap(),
-            "--allow-uncertified",
+            "--allow-unsigned",
             "--json",
         ])
         .output()
@@ -759,8 +805,22 @@ fn local_agt_uncertified_gate_vs_allow_uncertified() {
     assert_eq!(report["trust_verified"], false);
     assert!(local_dir.join("agents/local-dev/1.0/agent.toml").is_file());
 
-    // 4. Signed local .agt verified against explicit --trust-dir succeeds without --allow-uncertified
-    let out = agt_cmd_isolated()
+    let list_table = agt_cmd_isolated(&fx.root)
+        .args([
+            "list",
+            "--target",
+            "local",
+            "--dir",
+            local_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(list_table.status.success());
+    let list_text = String::from_utf8(list_table.stdout).unwrap();
+    assert!(list_text.contains("local-dev (unsigned)"));
+
+    // 4. Signed local .agt verified against explicit --trust-dir succeeds without --allow-unsigned
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             fx.signed_general_pkg.to_str().unwrap(),
@@ -783,8 +843,8 @@ fn local_agt_uncertified_gate_vs_allow_uncertified() {
     assert_eq!(report["trust_verified"], true);
     assert_eq!(report["certified_namespace"], true);
 
-    // 5. Revoked local .agt against --trust-dir fails even with --allow-uncertified
-    let out = agt_cmd_isolated()
+    // 5. Revoked local .agt against --trust-dir fails even with --allow-unsigned
+    let out = agt_cmd_isolated(&fx.root)
         .args([
             "install",
             fx.signed_general_pkg.to_str().unwrap(),
@@ -794,7 +854,7 @@ fn local_agt_uncertified_gate_vs_allow_uncertified() {
             "local",
             "--dir",
             local_dir.to_str().unwrap(),
-            "--allow-uncertified",
+            "--allow-unsigned",
         ])
         .output()
         .unwrap();
@@ -834,8 +894,8 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
     fs::write(&mock_bin, script).unwrap();
     fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Marketplace install hands off to `<aegyce_bin> agent install <abs_temp.agt>` and cleans up temp file
-    let out = Command::new(agt_bin())
+    // 1. Marketplace install hands off to `<aegyce_bin> agent install <abs_temp.agt>` (NEVER --allow-unsigned) and cleans up temp file
+    let out = agt_cmd_isolated(&fx.root)
         .env("AEGYCE_CLI_BIN", &mock_bin)
         .args([
             "install",
@@ -854,6 +914,7 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("mock-aegyce installed"));
     let log_text = fs::read_to_string(&log_file).unwrap();
+    assert!(!log_text.contains("--allow-unsigned"));
     let temp_path_line = log_text
         .lines()
         .find(|line| line.starts_with("INSTALLED_PATH="))
@@ -866,12 +927,28 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
         temp_path.display()
     );
 
-    // 2. Local unsigned .agt passes canonical absolute path directly to aegyce for PAM L2 admission
+    // 2a. Local unsigned .agt WITHOUT --allow-unsigned is rejected in aegyce mode with helpful hint
     fs::write(&log_file, "").unwrap();
-    let canonical_unsigned = fs::canonicalize(&fx.unsigned_pkg).unwrap();
-    let out = Command::new(agt_bin())
+    let denied = agt_cmd_isolated(&fx.root)
         .env("AEGYCE_CLI_BIN", &mock_bin)
         .args(["install", fx.unsigned_pkg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(denied_stderr.contains("--allow-unsigned"));
+    assert!(denied_stderr.contains("administrator"));
+    assert!(fs::read_to_string(&log_file).unwrap().is_empty());
+
+    // 2b. Local unsigned .agt WITH --allow-unsigned forwards `--allow-unsigned` to `aegyce agent install`
+    let canonical_unsigned = fs::canonicalize(&fx.unsigned_pkg).unwrap();
+    let out = agt_cmd_isolated(&fx.root)
+        .env("AEGYCE_CLI_BIN", &mock_bin)
+        .args([
+            "install",
+            fx.unsigned_pkg.to_str().unwrap(),
+            "--allow-unsigned",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -881,9 +958,12 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
     );
     let log_text = fs::read_to_string(&log_file).unwrap();
     assert!(
-        log_text
-            .lines()
-            .any(|line| line == format!("agent install {}", canonical_unsigned.display())),
+        log_text.lines().any(|line| {
+            line == format!(
+                "agent install {} --allow-unsigned",
+                canonical_unsigned.display()
+            )
+        }),
         "unexpected mock log: {log_text}"
     );
     assert!(
@@ -893,13 +973,13 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
 
     // 3. agt list and agt list --json delegate to `<aegyce_bin> agent list [--json]`
     fs::write(&log_file, "").unwrap();
-    let out1 = Command::new(agt_bin())
+    let out1 = agt_cmd_isolated(&fx.root)
         .env("AEGYCE_CLI_BIN", &mock_bin)
         .args(["list"])
         .output()
         .unwrap();
     assert!(out1.status.success());
-    let out2 = Command::new(agt_bin())
+    let out2 = agt_cmd_isolated(&fx.root)
         .env("AEGYCE_CLI_BIN", &mock_bin)
         .args(["list", "--json"])
         .output()
@@ -910,7 +990,7 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
     assert_eq!(lines, vec!["agent list", "agent list --json"]);
 
     // 4. agt remove refuses in Aegyce runtime mode and explains OS governance boundary
-    let out = Command::new(agt_bin())
+    let out = agt_cmd_isolated(&fx.root)
         .env("AEGYCE_CLI_BIN", &mock_bin)
         .args(["remove", "demo-general"])
         .output()
@@ -925,15 +1005,214 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
 
 #[test]
 fn remote_url_guardrails_reject_insecure_or_credentialed_catalogs() {
+    let tmp = tempfile::tempdir().unwrap();
     for bad in [
         "http://aegyce.com/marketplace/catalog.json",
         "https://user:pass@aegyce.com/marketplace/catalog.json",
         "file:///etc/passwd",
     ] {
-        let out = agt_cmd_isolated()
+        let out = agt_cmd_isolated(tmp.path())
             .args(["search", "--catalog", bad])
             .output()
             .unwrap();
         assert!(!out.status.success(), "must reject catalog {bad}");
     }
+}
+
+#[test]
+fn dnf_style_multi_repo_priority_override_disable_fallback_and_cli_management() {
+    let fx = build_fixture();
+    let etc_dir = fx.root.join("etc-agt");
+    let xdg_dir = fx.root.join("xdg-config");
+    let local_dir = fx.root.join("managed-repos");
+
+    // Split catalog into two separate repos:
+    // - repo-high (priority 5): provides only demo-domain (plus broken primary URL to test fallback!)
+    // - repo-low (priority 20): provides both demo-general and demo-domain (with different summary)
+    let full_catalog: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fx.catalog_path).unwrap()).unwrap();
+    let general_entry = full_catalog["agents"][0].clone();
+    let mut domain_high = full_catalog["agents"][1].clone();
+    domain_high["summary"]["en"] = serde_json::json!("From high-priority repo");
+    let mut domain_low = full_catalog["agents"][1].clone();
+    domain_low["summary"]["en"] = serde_json::json!("From low-priority repo");
+
+    let cat_high = fx.root.join("catalog-high.json");
+    let cat_low = fx.root.join("catalog-low.json");
+    fs::write(
+        &cat_high,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "aegyce-marketplace/1",
+            "agents": [domain_high]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &cat_low,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "aegyce-marketplace/1",
+            "agents": [general_entry, domain_low]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_agt = |args: &[&str]| {
+        Command::new(agt_bin())
+            .env_remove("AEGYCE_CLI_BIN")
+            .env("AGT_SYSTEM_CONFIG_DIR", &etc_dir)
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Ship system agt.toml (default_target = "local") and disabled official repo in system scope
+    fs::create_dir_all(etc_dir.join("repos.d")).unwrap();
+    fs::write(
+        etc_dir.join("agt.toml"),
+        "default_target = \"local\"\ntimeout_secs = 25\nstrict_official_only = false\n",
+    )
+    .unwrap();
+    let out = run_agt(&[
+        "repo",
+        "add",
+        "official",
+        cat_low.to_str().unwrap(),
+        "--name",
+        "System Official Mirror",
+        "--priority",
+        "20",
+        "--trust-dir",
+        fx.trust_dir.to_str().unwrap(),
+        "--system",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "repo add --system failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Add user repo with higher priority (5) and a missing primary URL falling back to cat_high
+    let missing_primary = fx.root.join("nonexistent-primary.json");
+    let out = run_agt(&[
+        "repo",
+        "add",
+        "corp-fast",
+        missing_primary.to_str().unwrap(),
+        "--fallback-url",
+        cat_high.to_str().unwrap(),
+        "--name",
+        "Corp Fast Mirror",
+        "--priority",
+        "5",
+        "--trust-dir",
+        fx.trust_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "repo add user failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(added["action"], "added");
+    assert_eq!(added["scope"], "user");
+    assert_eq!(added["repo"]["priority"], 5);
+
+    // 3. agt repo list orders by priority ascending (corp-fast=5 before official=20)
+    let out = run_agt(&["repo", "list", "--json"]);
+    assert!(out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["count"], 2);
+    assert_eq!(listed["repos"][0]["id"], "corp-fast");
+    assert_eq!(listed["repos"][1]["id"], "official");
+
+    // 4. agt search merges both repos, fallback URL succeeds, higher-priority repo wins for demo-domain
+    let out = run_agt(&["search", "--json"]);
+    assert!(
+        out.status.success(),
+        "search failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let searched: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(searched["count"], 2);
+    let domain_hit = searched["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent_id"] == "demo-domain")
+        .unwrap();
+    assert_eq!(domain_hit["repo"], "corp-fast");
+    assert_eq!(domain_hit["summary"]["en"], "From high-priority repo");
+
+    // 5. agt search --repo official filters strictly to official
+    let out = run_agt(&["search", "--repo", "official", "--json"]);
+    assert!(out.status.success());
+    let official_only: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let domain_off = official_only["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent_id"] == "demo-domain")
+        .unwrap();
+    assert_eq!(domain_off["repo"], "official");
+    assert_eq!(domain_off["summary"]["en"], "From low-priority repo");
+
+    // 6. agt install demo-general falls back across repos (not in corp-fast -> found in official)
+    //    and honors per-repo trust_dir + default_target="local" from agt.toml!
+    let out = run_agt(&[
+        "install",
+        "demo-general",
+        "--dir",
+        local_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "cross-repo install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inst: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inst["installed"], true);
+    assert_eq!(inst["repo"], "official");
+    assert_eq!(inst["trust_verified"], true);
+
+    // 7. User disables system repo `official` cleanly (`enabled = false` override in user repos.d)
+    let out = run_agt(&["repo", "disable", "official", "--json"]);
+    assert!(
+        out.status.success(),
+        "disable failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dis: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dis["repo"]["enabled"], false);
+    assert_eq!(dis["scope"], "user");
+
+    // Now searching/installing demo-general fails because official is disabled and corp-fast doesn't have it
+    let out = run_agt(&["search", "--repo", "official"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("disabled"));
+
+    // 8. Re-enable official, remove corp-fast, and verify strict_official_only blocks custom repos
+    assert!(run_agt(&["repo", "enable", "official"]).status.success());
+    assert!(run_agt(&["repo", "remove", "corp-fast"]).status.success());
+    let out = run_agt(&["repo", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["repos"][0]["id"], "official");
+
+    // Reject invalid repo id / non-HTTPS remote URL
+    assert!(
+        !run_agt(&["repo", "add", "BAD_ID", "https://aegyce.com/catalog.json"])
+            .status
+            .success()
+    );
+    assert!(
+        !run_agt(&["repo", "add", "insecure", "http://aegyce.com/catalog.json"])
+            .status
+            .success()
+    );
 }

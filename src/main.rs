@@ -16,9 +16,13 @@ use agt::{
     init::{InitOptions, scaffold_package},
     install::{
         InstallOptions, InstallOutcome, InstallReport, InstallTarget, ListReport, RemoveReport,
-        SearchReport, install_agent, list_agents, load_catalog, remove_agent, search_catalog,
+        SearchReport, install_agent, list_agents, remove_agent, search_repositories,
     },
     proto::AgentDescriptorPb,
+    repo::{
+        AddRepoOptions, ConfigPaths, RepoListReport, RepoMutationReport, add_repo, list_repos,
+        remove_repo, set_repo_enabled,
+    },
     spec::{AgentDescriptor, AgentKind, AgentManifest, DESCRIPTOR},
     zip::MAX_ARCHIVE,
 };
@@ -83,26 +87,102 @@ impl From<TargetArg> for InstallTarget {
 }
 
 #[derive(Subcommand)]
+enum RepoCommand {
+    /// List all configured repositories ordered by priority.
+    List {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a repository configuration to repos.d/<id>.toml.
+    Add {
+        /// Repository identifier ([a-z0-9][a-z0-9._-]{0,63}).
+        id: String,
+        /// Primary catalog HTTPS URL or local catalog.json path.
+        url: String,
+        /// Human-readable repository display name (defaults to <id>).
+        #[arg(long)]
+        name: Option<String>,
+        /// Repository priority (lower numbers take precedence; default 100).
+        #[arg(long)]
+        priority: Option<u32>,
+        /// Optional per-repository trust directory (publishers.pem, revocations.pem, policy.json).
+        #[arg(long)]
+        trust_dir: Option<PathBuf>,
+        /// Optional fallback catalog HTTPS URL or local path (repeatable).
+        #[arg(long = "fallback-url")]
+        fallback_urls: Vec<String>,
+        /// Write into system /etc/agt/repos.d instead of user config.
+        #[arg(long)]
+        system: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a repository definition from repos.d.
+    Remove {
+        /// Repository identifier to remove.
+        id: String,
+        /// Remove from system /etc/agt/repos.d instead of user config.
+        #[arg(long)]
+        system: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a configured repository.
+    Enable {
+        /// Repository identifier to enable.
+        id: String,
+        /// Modify system /etc/agt/repos.d instead of user config.
+        #[arg(long)]
+        system: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a configured repository (user scope cleanly overrides system repos).
+    Disable {
+        /// Repository identifier to disable.
+        id: String,
+        /// Modify system /etc/agt/repos.d instead of user config.
+        #[arg(long)]
+        system: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
-    /// Install an agent from the official marketplace catalog or a local .agt archive.
+    /// Manage DNF-style repository configurations (/etc/agt/repos.d and ~/.config/agt/repos.d).
+    Repo {
+        #[command(subcommand)]
+        action: RepoCommand,
+    },
+    /// Install an agent from configured repositories or a local .agt archive.
     Install {
         /// Agent identifier (<agent_id>, <agent_id>@<X.Y>) or path to a local .agt file.
         spec: String,
-        /// Marketplace catalog HTTPS URL or local catalog.json file path.
+        /// Marketplace catalog HTTPS URL or local catalog.json file path (overrides configured repos).
         #[arg(long)]
         catalog: Option<String>,
+        /// Query only the named configured repository ID.
+        #[arg(long)]
+        repo: Option<String>,
         /// Explicit publisher trust directory (publishers.pem, revocations.pem, policy.json).
         #[arg(long)]
         trust_dir: Option<PathBuf>,
-        /// Installation target: auto (detect Aegyce runtime), aegyce, or local.
-        #[arg(long, value_enum, default_value_t = TargetArg::Auto)]
-        target: TargetArg,
+        /// Installation target: auto (detect Aegyce runtime), aegyce, or local (defaults to config default_target).
+        #[arg(long, value_enum)]
+        target: Option<TargetArg>,
         /// Local managed directory override (defaults to ~/.local/share/agt).
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Allow installing unsigned or uncertified local .agt archives in local mode.
+        /// Allow trial-installing unsigned or uncertified local .agt archives (Aegyce OS requires local admin confirmation; never allowed for remote repos).
         #[arg(long)]
-        allow_uncertified: bool,
+        allow_unsigned: bool,
         /// Verify and resolve installation plan without modifying disk or invoking runtime.
         #[arg(long)]
         dry_run: bool,
@@ -110,13 +190,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Search agents in the marketplace catalog.
+    /// Search agents across enabled repositories or an explicit catalog.
     Search {
         /// Optional query tokens (free text, kind:<kind>, or @<namespace>).
         query: Vec<String>,
-        /// Marketplace catalog HTTPS URL or local catalog.json file path.
+        /// Marketplace catalog HTTPS URL or local catalog.json file path (overrides configured repos).
         #[arg(long)]
         catalog: Option<String>,
+        /// Query only the named configured repository ID.
+        #[arg(long)]
+        repo: Option<String>,
         /// Filter by agent kind.
         #[arg(long, value_enum)]
         kind: Option<KindArg>,
@@ -126,9 +209,9 @@ enum Command {
     },
     /// List installed agents (delegates to Aegyce runtime when active, else local registry).
     List {
-        /// Listing target: auto (detect Aegyce runtime), aegyce, or local.
-        #[arg(long, value_enum, default_value_t = TargetArg::Auto)]
-        target: TargetArg,
+        /// Listing target: auto (detect Aegyce runtime), aegyce, or local (defaults to config default_target).
+        #[arg(long, value_enum)]
+        target: Option<TargetArg>,
         /// Local managed directory override (defaults to ~/.local/share/agt).
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -140,9 +223,9 @@ enum Command {
     Remove {
         /// Agent identifier slug to remove.
         agent_id: String,
-        /// Removal target: auto (detect Aegyce runtime), aegyce, or local.
-        #[arg(long, value_enum, default_value_t = TargetArg::Auto)]
-        target: TargetArg,
+        /// Removal target: auto (detect Aegyce runtime), aegyce, or local (defaults to config default_target).
+        #[arg(long, value_enum)]
+        target: Option<TargetArg>,
         /// Local managed directory override (defaults to ~/.local/share/agt).
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -288,23 +371,26 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Command::Repo { action } => cmd_repo(action),
         Command::Install {
             spec,
             catalog,
+            repo,
             trust_dir,
             target,
             dir,
-            allow_uncertified,
+            allow_unsigned,
             dry_run,
             json,
         } => cmd_install(
             InstallOptions {
                 spec,
                 catalog,
+                repo,
                 trust_dir,
-                target: target.into(),
+                target: target.map(Into::into),
                 dir,
-                allow_uncertified,
+                allow_unsigned,
                 dry_run,
             },
             json,
@@ -312,16 +398,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Search {
             query,
             catalog,
+            repo,
             kind,
             json,
-        } => cmd_search(&query, catalog.as_deref(), kind.map(KindArg::as_str), json),
-        Command::List { target, dir, json } => cmd_list(target.into(), dir.as_deref(), json),
+        } => cmd_search(
+            &query,
+            catalog.as_deref(),
+            repo.as_deref(),
+            kind.map(KindArg::as_str),
+            json,
+        ),
+        Command::List { target, dir, json } => {
+            cmd_list(target.map(Into::into), dir.as_deref(), json)
+        }
         Command::Remove {
             agent_id,
             target,
             dir,
             json,
-        } => cmd_remove(&agent_id, target.into(), dir.as_deref(), json),
+        } => cmd_remove(&agent_id, target.map(Into::into), dir.as_deref(), json),
         Command::Init {
             dir,
             name,
@@ -634,6 +729,140 @@ fn print_inspect(summary: &InspectSummary) {
     println!("signature_status: {}", summary.signature_status);
 }
 
+fn cmd_repo(action: RepoCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = ConfigPaths::from_env();
+    match action {
+        RepoCommand::List { json } => {
+            let report = list_repos(&paths)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_repo_list(&report);
+            }
+        }
+        RepoCommand::Add {
+            id,
+            url,
+            name,
+            priority,
+            trust_dir,
+            fallback_urls,
+            system,
+            json,
+        } => {
+            let report = add_repo(
+                &paths,
+                AddRepoOptions {
+                    id,
+                    url,
+                    fallback_urls,
+                    name,
+                    priority,
+                    trust_dir,
+                    system,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_repo_mutation(&report);
+            }
+        }
+        RepoCommand::Remove { id, system, json } => {
+            let report = remove_repo(&paths, &id, system)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_repo_mutation(&report);
+            }
+        }
+        RepoCommand::Enable { id, system, json } => {
+            let report = set_repo_enabled(&paths, &id, true, system)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_repo_mutation(&report);
+            }
+        }
+        RepoCommand::Disable { id, system, json } => {
+            let report = set_repo_enabled(&paths, &id, false, system)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_repo_mutation(&report);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_repo_list(report: &RepoListReport) {
+    if report.repos.is_empty() {
+        println!("No repositories configured.");
+        return;
+    }
+    let id_w = report
+        .repos
+        .iter()
+        .map(|r| r.id.len())
+        .max()
+        .unwrap_or(2)
+        .max(2);
+    let name_w = report
+        .repos
+        .iter()
+        .map(|r| r.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!(
+        "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  URLS / TRUST",
+        "ID", "NAME", "STATUS", "PRIORITY", "SCOPE"
+    );
+    for repo in &report.repos {
+        let status = if repo.enabled { "enabled" } else { "disabled" };
+        let urls = repo.urls.join(", ");
+        match &repo.trust_dir {
+            Some(trust) => println!(
+                "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  {} (trust_dir={})",
+                repo.id,
+                repo.name,
+                status,
+                repo.priority,
+                repo.scope.as_str(),
+                urls,
+                trust
+            ),
+            None => println!(
+                "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  {}",
+                repo.id,
+                repo.name,
+                status,
+                repo.priority,
+                repo.scope.as_str(),
+                urls
+            ),
+        }
+    }
+}
+
+fn print_repo_mutation(report: &RepoMutationReport) {
+    let status = if report.repo.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    println!(
+        "{} repo '{}' (scope={}, status={}, priority={}, file={})",
+        report.action,
+        report.repo.id,
+        report.scope.as_str(),
+        status,
+        report.repo.priority,
+        report.path
+    );
+}
+
 fn cmd_install(options: InstallOptions, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     match install_agent(&options)? {
         InstallOutcome::DelegatedToAegyce(_) => Ok(()),
@@ -651,13 +880,13 @@ fn cmd_install(options: InstallOptions, json: bool) -> Result<(), Box<dyn std::e
 fn cmd_search(
     query_parts: &[String],
     catalog: Option<&str>,
+    repo: Option<&str>,
     kind: Option<&str>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let loaded = load_catalog(catalog)?;
     let joined = query_parts.join(" ");
     let query = (!joined.trim().is_empty()).then_some(joined.as_str());
-    let report = search_catalog(&loaded, query, kind);
+    let report = search_repositories(&ConfigPaths::from_env(), query, kind, catalog, repo)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -667,7 +896,7 @@ fn cmd_search(
 }
 
 fn cmd_list(
-    target: InstallTarget,
+    target: Option<InstallTarget>,
     dir: Option<&Path>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -683,7 +912,7 @@ fn cmd_list(
 
 fn cmd_remove(
     agent_id: &str,
-    target: InstallTarget,
+    target: Option<InstallTarget>,
     dir: Option<&Path>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -753,16 +982,40 @@ fn print_search(report: &SearchReport) {
         .max()
         .unwrap_or(9)
         .max(9);
-    println!(
-        "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  SUMMARY",
-        "AGENT", "VERSION", "KIND", "NAMESPACE"
-    );
-    for agent in &report.agents {
-        let summary = truncate_summary(agent.primary_summary(), 72);
+    let has_repo = report.agents.iter().any(|a| a.repo.is_some());
+    if has_repo {
+        let repo_w = report
+            .agents
+            .iter()
+            .filter_map(|a| a.repo.as_deref())
+            .map(str::len)
+            .max()
+            .unwrap_or(4)
+            .max(4);
         println!(
-            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {}",
-            agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, summary
+            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  SUMMARY",
+            "AGENT", "VERSION", "KIND", "NAMESPACE", "REPO"
         );
+        for agent in &report.agents {
+            let summary = truncate_summary(agent.primary_summary(), 72);
+            let repo = agent.repo.as_deref().unwrap_or("-");
+            println!(
+                "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  {}",
+                agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, repo, summary
+            );
+        }
+    } else {
+        println!(
+            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  SUMMARY",
+            "AGENT", "VERSION", "KIND", "NAMESPACE"
+        );
+        for agent in &report.agents {
+            let summary = truncate_summary(agent.primary_summary(), 72);
+            println!(
+                "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {}",
+                agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, summary
+            );
+        }
     }
 }
 
@@ -800,7 +1053,7 @@ fn print_list(report: &ListReport) {
         .unwrap_or(9)
         .max(9);
     println!(
-        "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<11}  PATH",
+        "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  PATH",
         "AGENT", "VERSION", "KIND", "NAMESPACE", "TRUST"
     );
     for agent in &report.agents {
@@ -809,12 +1062,12 @@ fn print_list(report: &ListReport) {
         } else if agent.trust_verified {
             "trusted"
         } else if agent.signed {
-            "signed"
-        } else {
             "uncertified"
+        } else {
+            "local-dev (unsigned)"
         };
         println!(
-            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<11}  {}",
+            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  {}",
             agent.agent_id,
             agent.version,
             agent.kind,

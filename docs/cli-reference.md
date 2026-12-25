@@ -15,17 +15,75 @@ Exit status is `0` on success and non-zero (`1`) on validation, cryptographic, o
 
 ---
 
+## Repository Configuration Files
+
+`agt` uses a DNF-style configuration hierarchy (lowest to highest precedence):
+
+1. **Built-in default (`official`)**: Used only when no repository file defines `id = "official"`. Primary URL `https://aegyce.com/marketplace/catalog.json`, fallback `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`, `priority = 10`.
+2. **System configuration**: `/etc/agt/agt.toml` and `/etc/agt/repos.d/*.toml` (sorted lexicographically; Aegyce OS ships default `/etc/agt/agt.toml` and `/etc/agt/repos.d/official.toml`).
+3. **User configuration**: `${XDG_CONFIG_HOME:-~/.config}/agt/config.toml` and `${XDG_CONFIG_HOME:-~/.config}/agt/repos.d/*.toml`. A user repository with the same `id` overrides the system definition (`enabled = false` disables a system repository cleanly).
+4. **CLI overrides**: `--catalog <URL_OR_PATH>`, `--repo <ID>`, `--trust-dir <DIR>`, and `--target <TARGET>`.
+
+### Global Config (`agt.toml` / `config.toml`)
+
+```toml
+default_target = "auto" # auto | aegyce | local
+timeout_secs = 60       # 1..=600
+strict_official_only = false
+trust_dir = "/etc/aegyce-runtime/publishers" # optional
+```
+
+### Repository Definition (`repos.d/<id>.toml`)
+
+```toml
+id = "official" # [a-z0-9][a-z0-9._-]{0,63}
+name = "Aegyce Official Marketplace"
+enabled = true
+priority = 10   # 0..=9999; lower numbers take precedence
+urls = [
+  "https://aegyce.com/marketplace/catalog.json",
+  "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json",
+]
+trust_dir = "/etc/aegyce-runtime/publishers" # optional per-repo trust dir
+```
+
+Remote URLs must be credential-free HTTPS (`https://...`); local paths are permitted for local development catalogs.
+
+---
+
+## `agt repo`
+
+Manage DNF-style repository configurations in user (`~/.config/agt/repos.d/`) or system (`--system`, `/etc/agt/repos.d/`) scope.
+
+```bash
+agt repo list [--json]
+agt repo add <ID> <URL_OR_PATH> [--name <NAME>] [--priority <N>] [--trust-dir <DIR>] [--fallback-url <URL>]... [--system] [--json]
+agt repo remove <ID> [--system] [--json]
+agt repo enable <ID> [--system] [--json]
+agt repo disable <ID> [--system] [--json]
+```
+
+| Subcommand | Description |
+| --- | --- |
+| `list` | List all resolved repositories ordered by `(priority, id)`, showing status, priority, scope (`builtin`/`system`/`user`), URLs, and optional `trust_dir`. |
+| `add` | Validate and atomically write `repos.d/<id>.toml` (supports repeatable `--fallback-url`). |
+| `remove` | Remove a repository file from user (or `--system`) `repos.d/`. |
+| `enable` / `disable` | Toggle `enabled` in user or `--system` scope; disabling a system repo in user scope writes a clean user override without modifying `/etc/agt`. |
+
+---
+
 ## `agt install`
 
-Install an agent from the official marketplace catalog (`<agent_id>` or `<agent_id>@<X.Y>`) or from a local `.agt` archive path.
+Install an agent from enabled repositories (`<agent_id>` or `<agent_id>@<X.Y>`) or from a local `.agt` archive path.
 
 ```bash
 agt install <SPEC> \
   [--catalog <URL_OR_PATH>] \
+  [--repo <ID>] \
   [--trust-dir <DIR>] \
   [--target auto|aegyce|local] \
   [--dir <DIR>] \
-  [--allow-uncertified] \
+  [--allow-unsigned] \
   [--dry-run] \
   [--json]
 ```
@@ -33,32 +91,34 @@ agt install <SPEC> \
 | Argument / Flag | Required | Default | Description |
 | --- | --- | --- | --- |
 | `<SPEC>` | Yes | — | `<agent_id>`, `<agent_id>@<X.Y>`, or path to a local `.agt` file. |
-| `--catalog <URL_OR_PATH>` | No | `https://aegyce.com/marketplace/catalog.json` | Credential-free HTTPS catalog URL or local `catalog.json` path (falls back to `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json` when omitted). |
-| `--trust-dir <DIR>` | No | Auto-resolved | Explicit trust directory (`publishers.pem`, optional `revocations.pem` and `policy.json`). Overrides system `/etc/aegyce-runtime/publishers/` and the compiled-in official root CA. |
-| `--target <TARGET>` | No | `auto` | `auto` detects an active Aegyce OS runtime (`AEGYCE_CLI_BIN` or `/run/aegyce-runtime-access-portal/login.sock` + `/usr/bin/aegyce`) and delegates to `aegyce agent install <abs.agt>`, otherwise installs into the local managed directory. `aegyce` forces runtime handoff; `local` forces standalone local installation. |
+| `--catalog <URL_OR_PATH>` | No | Configured repos | Explicit credential-free HTTPS catalog URL or local `catalog.json` path (cannot be combined with `--repo`). |
+| `--repo <ID>` | No | All enabled repos | Query only the named enabled repository ID instead of all enabled repositories in `(priority, id)` order. |
+| `--trust-dir <DIR>` | No | Auto-resolved | Explicit trust directory (`publishers.pem`, optional `revocations.pem` and `policy.json`). Overrides per-repo `trust_dir`, global `trust_dir`, `/etc/aegyce-runtime/publishers/`, and the compiled-in official root CA. |
+| `--target <TARGET>` | No | Config `default_target` (`auto`) | `auto` detects an active Aegyce OS runtime (`AEGYCE_CLI_BIN` or `/run/aegyce-runtime-access-portal/login.sock` + `/usr/bin/aegyce`) and delegates to `aegyce agent install <abs.agt>`, otherwise installs into the local managed directory. `aegyce` forces runtime handoff; `local` forces standalone local installation. |
 | `--dir <DIR>` | No | `~/.local/share/agt` | Local managed directory override (`agents/<agent_id>/<version>/` + `registry.json`). |
-| `--allow-uncertified` | No | `false` | Permit installing unsigned or self-signed local `.agt` files in `local` mode (marketplace installs and revoked certificates are never bypassed). |
+| `--allow-unsigned` | No | `false` | Permit trial-installing unsigned or uncertified **local** `.agt` files after full archive integrity and security guardrail checks. In `aegyce` target mode, forwards `--allow-unsigned` to `aegyce agent install` where a local console administrator must confirm via password (SSH sessions are rejected). Remote/repository installs and revoked certificates are NEVER bypassed. |
 | `--dry-run` | No | `false` | Resolve, download, and verify integrity and trust without modifying disk or invoking `aegyce`. |
 | `--json` | No | `false` | Emit structured JSON output (in local mode or `--dry-run`). |
 
-Marketplace installs enforce credential-free HTTPS, bounded transfer sizes (`<= 2 MiB` catalog/trust, `<= 35 MiB` archive), exact SHA-256 verification against `catalog.json`, and full offline RFC 5280 certificate chain, CRL, `revoked_keys`, and `certified` namespace verification. Network fetches never replace the compiled-in root CA certificate.
+Remote/repository installs ALWAYS enforce credential-free HTTPS, bounded transfer sizes (`<= 2 MiB` catalog/trust, `<= 35 MiB` archive), exact SHA-256 verification against `catalog.json`, and full offline RFC 5280 certificate chain, CRL, `revoked_keys`, and `certified` namespace verification. Network fetches never replace the compiled-in root CA certificate, and unsigned remote packages are strictly forbidden.
 
 ---
 
 ## `agt search`
 
-Query the marketplace catalog and filter entries by free text, `kind:<kind>`, or `@<namespace>`.
+Query enabled repositories in ascending `(priority, id)` order (or an explicit `--repo` / `--catalog`) and filter entries by free text, `kind:<kind>`, or `@<namespace>`.
 
 ```bash
-agt search [QUERY...] [--catalog <URL_OR_PATH>] [--kind general|collaboration|domain] [--json]
+agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--kind general|collaboration|domain] [--json]
 ```
 
 | Argument / Flag | Required | Description |
 | --- | --- | --- |
 | `[QUERY...]` | No | Optional whitespace-separated filter tokens (`text`, `kind:<kind>`, or `@<namespace>`). |
-| `--catalog <URL_OR_PATH>` | No | Credential-free HTTPS catalog URL or local `catalog.json` path. |
+| `--catalog <URL_OR_PATH>` | No | Explicit credential-free HTTPS catalog URL or local `catalog.json` path. |
+| `--repo <ID>` | No | Restrict search to a single enabled repository ID. |
 | `--kind <KIND>` | No | Filter by agent kind (`general`, `collaboration`, or `domain`). |
-| `--json` | No | Emit structured JSON output (`{"catalog": "...", "count": N, "agents": [...]}`). |
+| `--json` | No | Emit structured JSON output (`{"catalog": "...", "repos": [...], "count": N, "agents": [...]}`). |
 
 ---
 
