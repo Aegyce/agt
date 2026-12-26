@@ -27,21 +27,23 @@ use crate::{
     digest,
     guard::bounded_read,
     invalid,
-    repo::{ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories},
+    repo::{
+        ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories,
+        write_atomic_checked,
+    },
     spec::{
         agent_id as valid_agent_id, identifier as valid_namespace, is_sha256_hex, parse_version,
     },
     zip::MAX_ARCHIVE,
 };
 
+pub use crate::repo::{
+    DEFAULT_CATALOG_URL, FALLBACK_CATALOG_URL, InstallTarget, validate_remote_https_url,
+};
+
 /// Compiled-in public Aegyce OS Official Publisher Root X.509 certificate.
 pub const OFFICIAL_ROOT_PEM: &[u8] = include_bytes!("official_root.pem");
 
-/// Primary official marketplace catalog URL.
-pub const DEFAULT_CATALOG_URL: &str = "https://aegyce.com/marketplace/catalog.json";
-/// Fallback official marketplace catalog URL.
-pub const FALLBACK_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json";
 /// Official marketplace CRL bundle URL.
 pub const DEFAULT_TRUST_REVOCATIONS_URL: &str =
     "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/trust/revocations.pem";
@@ -66,18 +68,6 @@ pub const MAX_DOWNLOAD_ARCHIVE_BYTES: usize = 35 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const REGISTRY_SCHEMA_VERSION: &str = "agt-registry/1";
 const CATALOG_SCHEMA_VERSION: &str = "aegyce-marketplace/1";
-
-/// Target installation and listing mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum InstallTarget {
-    /// Detect Aegyce runtime automatically; fall back to local managed directory.
-    #[default]
-    Auto,
-    /// Delegate to Aegyce OS runtime (`aegyce agent ...`).
-    Aegyce,
-    /// Manage packages in a local standalone directory (`--dir` or `~/.local/share/agt`).
-    Local,
-}
 
 /// Origin of a loaded marketplace catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,34 +369,6 @@ pub struct RemoveReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub dir: String,
-}
-
-/// Validates that `raw` is a credential-free HTTPS URL without whitespace or control characters.
-pub fn validate_remote_https_url(raw: &str) -> Result<Url, PackageError> {
-    if raw.is_empty()
-        || raw.contains('\\')
-        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(invalid(format!("invalid remote HTTPS URL: {raw}")));
-    }
-    let url = Url::parse(raw).map_err(|_| invalid(format!("invalid remote HTTPS URL: {raw}")))?;
-    let authority = raw
-        .strip_prefix("https://")
-        .and_then(|tail| tail.split(['/', '?', '#']).next())
-        .unwrap_or_default();
-    if url.scheme() != "https"
-        || url.host_str().is_none_or(str::is_empty)
-        || authority.is_empty()
-        || authority.contains('@')
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid(format!(
-            "remote URL must be credential-free HTTPS: {raw}"
-        )));
-    }
-    Ok(url)
 }
 
 fn validate_url_segment(segment: &str, label: &str) -> Result<(), PackageError> {
@@ -1707,36 +1669,6 @@ fn save_local_registry(base_dir: &Path, registry: &LocalRegistry) -> Result<(), 
         .map_err(|err| invalid(format!("failed to serialize registry.json: {err}")))?;
     json.push(b'\n');
     write_atomic_checked(&reg_path, &json)
-}
-
-pub(crate) fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), PackageError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(invalid(format!(
-            "refusing to overwrite symlink: {}",
-            path.display()
-        )));
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-    }
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|err| err.error)?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
 }
 
 fn current_utc_timestamp() -> String {

@@ -6,9 +6,12 @@
 //! zero-unpack inspection, safe unpacking, and source scaffolding.
 
 pub mod archive;
+#[cfg(feature = "cli")]
 pub mod crypto;
 pub mod guard;
+#[cfg(feature = "cli")]
 pub mod init;
+#[cfg(feature = "cli")]
 pub mod install;
 pub mod proto;
 pub mod repo;
@@ -31,6 +34,8 @@ pub enum PackageError {
     Format(String),
     #[error("invalid Agent package")]
     Invalid,
+    #[error("immutable Agent version conflict")]
+    Conflict,
     #[error("Agent package I/O error: {0}")]
     Storage(#[from] std::io::Error),
 }
@@ -53,11 +58,11 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PackageError> {
+pub fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PackageError> {
     serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))
 }
 
-pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PackageError> {
+pub fn parse_toml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PackageError> {
     let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
     toml::from_str(text).map_err(|error| invalid(error.to_string()))
 }

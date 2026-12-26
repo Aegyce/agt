@@ -12,21 +12,93 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env,
+    fs::{self, File},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-use crate::{
-    PackageError,
-    guard::bounded_read,
-    install::{
-        DEFAULT_CATALOG_URL, FALLBACK_CATALOG_URL, InstallTarget, validate_remote_https_url,
-        write_atomic_checked,
-    },
-    invalid,
-};
+use crate::{PackageError, guard::bounded_read, invalid};
+
+/// Primary official marketplace catalog URL.
+pub const DEFAULT_CATALOG_URL: &str = "https://aegyce.com/marketplace/catalog.json";
+/// Fallback official marketplace catalog URL.
+pub const FALLBACK_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json";
+
+/// Target installation and listing mode configured via `default_target` or `--target`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallTarget {
+    /// Detect Aegyce runtime automatically; fall back to local managed directory.
+    #[default]
+    Auto,
+    /// Delegate to Aegyce OS runtime (`aegyce agent ...`).
+    Aegyce,
+    /// Manage packages in a local standalone directory (`--dir` or `~/.local/share/agt`).
+    Local,
+}
+
+/// Validates that `raw` is a credential-free HTTPS URL without whitespace or control characters.
+pub fn validate_remote_https_url(raw: &str) -> Result<Url, PackageError> {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid(format!("invalid remote HTTPS URL: {raw}")));
+    }
+    let url = Url::parse(raw).map_err(|_| invalid(format!("invalid remote HTTPS URL: {raw}")))?;
+    let authority = raw
+        .strip_prefix("https://")
+        .and_then(|tail| tail.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if url.scheme() != "https"
+        || url.host_str().is_none_or(str::is_empty)
+        || authority.is_empty()
+        || authority.contains('@')
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(format!(
+            "remote URL must be credential-free HTTPS: {raw}"
+        )));
+    }
+    Ok(url)
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file, refusing symlinks.
+pub fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), PackageError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(invalid(format!(
+            "refusing to overwrite symlink: {}",
+            path.display()
+        )));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
 
 /// System-wide configuration directory on Linux/Aegyce OS.
 pub const SYSTEM_CONFIG_DIR: &str = "/etc/agt";

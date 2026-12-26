@@ -17,25 +17,38 @@ path = "src/lib.rs"
 [[bin]]
 name = "agt"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = [
+    "dep:clap",
+    "dep:pem",
+    "dep:ring",
+    "dep:rustls",
+    "dep:ureq",
+    "dep:x509-parser",
+    "dep:zeroize",
+]
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
 crc32fast = "1.5"
 flate2 = "1.1"
-pem = "3.0"
+pem = { version = "3.0", optional = true }
 prost = "0.14"
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.27"
 thiserror = "2.0"
 toml = "0.9"
-ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"], optional = true }
 url = "2.5"
-x509-parser = { version = "0.18", features = ["verify"] }
-zeroize = "1.9"
+x509-parser = { version = "0.18", features = ["verify"], optional = true }
+zeroize = { version = "1.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

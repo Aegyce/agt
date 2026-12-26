@@ -1,11 +1,11 @@
 //! Validated `.agt` archive parsing, deterministic assembly, signing attachment, and safe unpacking.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{Cursor, Read, Seek, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use prost::Message;
@@ -22,6 +22,45 @@ use crate::{
 pub const MAX_CERT: usize = 64 * 1024;
 /// Maximum number of intermediate certificates allowed in `META-INF/chain/`.
 pub const MAX_CHAIN: usize = 8;
+
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 32;
+type ArchiveDigest = [u8; 32];
+
+struct Cache<T>(Mutex<VecDeque<(ArchiveDigest, usize, T)>>);
+
+impl<T: Clone> Cache<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+
+    fn get(&self, digest: ArchiveDigest) -> Option<T> {
+        let mut entries = self.0.lock().ok()?;
+        let index = entries.iter().position(|(key, _, _)| *key == digest)?;
+        let entry = entries.remove(index)?;
+        let value = entry.2.clone();
+        entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&self, digest: ArchiveDigest, size: usize, value: &T) {
+        if size <= CACHE_BYTES
+            && let Ok(mut entries) = self.0.lock()
+        {
+            entries.retain(|(key, _, _)| *key != digest);
+            let mut used: usize = entries.iter().map(|(_, bytes, _)| bytes).sum();
+            while entries.len() >= CACHE_ENTRIES || used + size > CACHE_BYTES {
+                if let Some((_, bytes, _)) = entries.pop_front() {
+                    used -= bytes;
+                }
+            }
+            entries.push_back((digest, size, value.clone()));
+        }
+    }
+}
+
+static ARCHIVES: Cache<Archive> = Cache::new();
+static METADATA: Cache<(AgentManifest, AgentDescriptorPb, bool)> = Cache::new();
 
 /// Fully validated in-memory `.agt` archive.
 #[derive(Clone, Debug)]
@@ -83,7 +122,29 @@ impl Archive {
     /// Parses and fully validates an `.agt` archive, including payload digests,
     /// content guards, and byte-for-byte `META-INF/descriptor.pb` equivalence.
     pub fn parse(bytes: &[u8]) -> Result<Self, PackageError> {
+        Self::parse_hashed(bytes, archive_digest(bytes)?)
+    }
+
+    /// Parses an `.agt` archive only when its SHA-256 digest matches `expected`.
+    pub fn parse_expected(bytes: &[u8], expected: &[u8]) -> Result<Option<Self>, PackageError> {
         let hash = archive_digest(bytes)?;
+        if hash.as_slice() != expected {
+            return Ok(None);
+        }
+        Self::parse_hashed(bytes, hash).map(Some)
+    }
+
+    fn parse_hashed(bytes: &[u8], hash: ArchiveDigest) -> Result<Self, PackageError> {
+        if let Some(archive) = ARCHIVES.get(hash) {
+            return Ok(archive);
+        }
+        let archive = Self::parse_uncached(bytes, hash)?;
+        let size = bytes.len() + archive.files.values().map(Vec::len).sum::<usize>();
+        ARCHIVES.insert(hash, size, &archive);
+        Ok(archive)
+    }
+
+    fn parse_uncached(bytes: &[u8], hash: ArchiveDigest) -> Result<Self, PackageError> {
         let mut reader = AgtReader::open(Cursor::new(bytes))?;
         let (manifest, raw, descriptor, _) = Self::read_metadata(&mut reader)?;
         if reader
@@ -151,10 +212,20 @@ impl Archive {
     pub fn inspect_metadata(
         bytes: &[u8],
     ) -> Result<(AgentManifest, AgentDescriptorPb, bool), PackageError> {
-        archive_digest(bytes)?;
+        let digest = archive_digest(bytes)?;
+        if let Some(archive) = ARCHIVES.get(digest) {
+            let signed = archive.is_signed();
+            return Ok((archive.manifest, (*archive.descriptor).clone(), signed));
+        }
+        if let Some(metadata) = METADATA.get(digest) {
+            return Ok(metadata);
+        }
         let mut reader = AgtReader::open(Cursor::new(bytes))?;
-        let (manifest, _, pb, signed) = Self::read_metadata(&mut reader)?;
-        Ok((manifest, pb, signed))
+        let (manifest, raw, pb, signed) = Self::read_metadata(&mut reader)?;
+        let size = raw.len() + manifest.entries.len() * 512;
+        let metadata = (manifest, pb, signed);
+        METADATA.insert(digest, size, &metadata);
+        Ok(metadata)
     }
 
     /// Returns the raw archive ZIP bytes.
@@ -165,6 +236,11 @@ impl Archive {
     /// Returns the SHA-256 digest of the complete archive bytes.
     pub fn sha256(&self) -> [u8; 32] {
         self.hash
+    }
+
+    /// Returns the lowercase hexadecimal SHA-256 digest of the complete archive bytes.
+    pub fn digest_hex(&self) -> String {
+        format!("{:x}", sha2::digest::Output::<Sha256>::from(self.hash))
     }
 
     /// Returns true if the archive carries a detached CMS signature and signer certificate.
@@ -246,6 +322,40 @@ impl Archive {
     /// Attaches a detached CMS signature and signer certificate with no intermediate chain.
     pub fn signed(&self, signature: &[u8], signer: &[u8]) -> Result<Self, PackageError> {
         self.signed_with_chain(signature, signer, &[])
+    }
+
+    /// Builds and validates an unsigned `.agt` archive from a payload file map.
+    pub fn unsigned(
+        source: Source,
+        version: &str,
+        files: &guard::Files,
+    ) -> Result<Self, PackageError> {
+        let manifest = manifest_for(source, version.into(), files)?;
+        Self::parse(&assemble_unsigned(&manifest, files)?)
+    }
+
+    /// Clones the validated payload files (excluding `META-INF/`) as a [`guard::Files`] map.
+    pub fn payload(&self) -> guard::Files {
+        self.inventory()
+            .map(|(path, mode, bytes)| (path.into(), (mode, bytes.to_vec())))
+            .collect()
+    }
+
+    /// Writes validated payload files (excluding `META-INF/`) into an existing staging root.
+    pub fn write_tree(&self, root: &Path) -> Result<(), PackageError> {
+        for entry in &self.manifest.entries {
+            let path = root.join(&entry.path);
+            fs::create_dir_all(path.parent().ok_or(PackageError::Invalid)?)?;
+            let mut file = fs::File::create_new(path)?;
+            file.write_all(self.files.get(&entry.path).ok_or(PackageError::Invalid)?)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(entry.mode.bits()))?;
+            }
+            file.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Safely unpacks all validated payload files (excluding `META-INF/`) into a

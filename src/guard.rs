@@ -61,7 +61,7 @@ fn contains_bytes(data: &[u8], pattern: &[u8]) -> bool {
     data.windows(pattern.len()).any(|v| v == pattern)
 }
 
-pub(crate) fn public_text(text: &str) -> bool {
+pub fn public_text(text: &str) -> bool {
     !text.as_bytes().contains(&0)
         && !contains_bytes(text.as_bytes(), b"PRIVATE KEY-----")
         && !contains_bytes(text.as_bytes(), b"OPENSSH PRIVATE KEY")
@@ -428,7 +428,7 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
     Ok(files)
 }
 
-pub(crate) fn entries(files: &Files) -> Vec<ManifestEntry> {
+pub fn entries(files: &Files) -> Vec<ManifestEntry> {
     files
         .iter()
         .map(|(path, (mode, bytes))| ManifestEntry {
@@ -468,7 +468,7 @@ fn sorted_unique(mut input: Vec<String>) -> Vec<String> {
     input
 }
 
-pub(crate) fn valid_text(s: &str, limit: usize) -> bool {
+pub fn valid_text(s: &str, limit: usize) -> bool {
     !s.is_empty() && s.len() <= limit && s.trim() == s && !s.chars().any(char::is_control)
 }
 
@@ -486,7 +486,7 @@ pub(crate) fn dependency(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-<>=!~[],*; '\"".contains(&b))
 }
 
-pub(crate) fn valid_shared_memory(entry: &SharedMemoryEntry) -> bool {
+pub fn valid_shared_memory(entry: &SharedMemoryEntry) -> bool {
     entry.sanitized
         && identifier(&entry.id)
         && !entry.content.trim().is_empty()
@@ -790,7 +790,7 @@ fn validate_configs(
     })
 }
 
-pub(crate) fn compile_descriptor_pb_with(
+pub fn compile_descriptor_pb_with(
     source: &Source,
     version_str: &str,
     paths: &BTreeSet<&str>,
