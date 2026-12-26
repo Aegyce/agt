@@ -27,10 +27,7 @@ use crate::{
     digest,
     guard::bounded_read,
     invalid,
-    repo::{
-        ConfigPaths, DEFAULT_TIMEOUT_SECS, RepoConfig, ResolvedConfig, load_resolved_config,
-        select_repositories,
-    },
+    repo::{ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories},
     spec::{
         agent_id as valid_agent_id, identifier as valid_namespace, is_sha256_hex, parse_version,
     },
@@ -469,11 +466,6 @@ fn build_https_agent(timeout_secs: u64) -> Agent {
         .new_agent()
 }
 
-/// Fetches a remote credential-free HTTPS resource with strict redirect validation and size cap.
-pub fn fetch_https_bounded(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, PackageError> {
-    fetch_https_bounded_with_timeout(raw_url, max_bytes, DEFAULT_TIMEOUT_SECS)
-}
-
 /// Fetches a remote credential-free HTTPS resource using an explicit global timeout in seconds.
 pub fn fetch_https_bounded_with_timeout(
     raw_url: &str,
@@ -583,14 +575,6 @@ pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
             version: None,
         })
     }
-}
-
-/// Loads a marketplace catalog from an explicit URL/path or default primary + fallback URLs.
-pub fn load_catalog(catalog_override: Option<&str>) -> Result<LoadedCatalog, PackageError> {
-    if let Some(source) = catalog_override {
-        return load_single_catalog_with_timeout(source, DEFAULT_TIMEOUT_SECS);
-    }
-    load_repo_catalog(&RepoConfig::builtin_official(), DEFAULT_TIMEOUT_SECS)
 }
 
 /// Loads a catalog from a configured repository by trying its `urls` in order.
@@ -934,19 +918,6 @@ fn cache_trust_file(cache_dir: &Path, name: &str, bytes: &[u8]) {
 ///    remote `revocations.pem` & `policy.json` cached in `~/.config/agt/trust/`.
 ///
 /// Network or cache NEVER replaces the compiled-in root CA certificate.
-pub fn resolve_trust_store(
-    trust_dir: Option<&Path>,
-    catalog: Option<&LoadedCatalog>,
-    require_revocation_and_policy: bool,
-) -> Result<TrustStore, PackageError> {
-    resolve_trust_store_with_timeout(
-        trust_dir,
-        catalog,
-        require_revocation_and_policy,
-        DEFAULT_TIMEOUT_SECS,
-    )
-}
-
 fn resolve_trust_store_with_timeout(
     trust_dir: Option<&Path>,
     catalog: Option<&LoadedCatalog>,
