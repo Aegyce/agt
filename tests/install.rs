@@ -23,6 +23,27 @@ fn agt_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agt"))
 }
 
+#[test]
+fn closed_output_is_a_command_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["repo", "list"],
+        &["repo", "list", "--json"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = agt_cmd_isolated(tmp.path())
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+    }
+}
+
 struct MarketplaceFixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -926,6 +947,21 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
         "temporary .agt handoff file must be cleaned up on exit: {}",
         temp_path.display()
     );
+
+    let out = agt_cmd_isolated(&fx.root)
+        .env("AEGYCE_CLI_BIN", &mock_bin)
+        .args(["install", "demo-general", "--json", "--catalog"])
+        .arg(&fx.catalog_path)
+        .arg("--trust-dir")
+        .arg(&fx.trust_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["target"], "aegyce");
+    assert_eq!(report["agent_id"], "demo-general");
+    assert_eq!(report["sha256"], fx.signed_general_sha256);
+    assert_eq!(report["installed"], true);
 
     // 2a. Local unsigned .agt WITHOUT --allow-unsigned is rejected in aegyce mode with helpful hint
     fs::write(&log_file, "").unwrap();

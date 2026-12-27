@@ -324,6 +324,22 @@ impl Archive {
         self.signed_with_chain(signature, signer, &[])
     }
 
+    /// Packs a source tree using the source identity and default version in `agent.toml`.
+    pub fn pack(source_dir: &Path, version_override: Option<&str>) -> Result<Self, PackageError> {
+        let files = guard::read_tree(source_dir)?;
+        let (_, descriptor_bytes) = files
+            .get(DESCRIPTOR)
+            .ok_or_else(|| invalid(format!("missing {DESCRIPTOR}")))?;
+        let descriptor: AgentDescriptor = parse_toml(descriptor_bytes)?;
+        let source = descriptor
+            .source
+            .ok_or_else(|| invalid("agent.toml must declare [source]"))?;
+        let version = version_override
+            .or(descriptor.version.as_deref())
+            .ok_or_else(|| invalid("version required via --version or agent.toml"))?;
+        Self::unsigned(source, version, &files)
+    }
+
     /// Builds and validates an unsigned `.agt` archive from a payload file map.
     pub fn unsigned(
         source: Source,
@@ -344,9 +360,14 @@ impl Archive {
     /// Writes validated payload files (excluding `META-INF/`) into an existing staging root.
     pub fn write_tree(&self, root: &Path) -> Result<(), PackageError> {
         for entry in &self.manifest.entries {
-            let path = root.join(&entry.path);
-            fs::create_dir_all(path.parent().ok_or(PackageError::Invalid)?)?;
-            let mut file = fs::File::create_new(path)?;
+            if !guard::valid_path(&entry.path) {
+                return Err(invalid(format!("unsafe unpack path: {}", entry.path)));
+            }
+            let target = root.join(&entry.path);
+            let parent = target.parent().ok_or(PackageError::Invalid)?;
+            ensure_no_symlink_components(root, &entry.path)?;
+            fs::create_dir_all(parent)?;
+            let mut file = fs::File::create_new(&target)?;
             file.write_all(self.files.get(&entry.path).ok_or(PackageError::Invalid)?)?;
             #[cfg(unix)]
             {
@@ -362,23 +383,7 @@ impl Archive {
     /// clean target directory, rejecting symlinks, path traversal, and non-empty targets.
     pub fn unpack_to(&self, root: &Path) -> Result<usize, PackageError> {
         prepare_empty_target_dir(root)?;
-        for entry in &self.manifest.entries {
-            if !guard::valid_path(&entry.path) {
-                return Err(invalid(format!("unsafe unpack path: {}", entry.path)));
-            }
-            let target = root.join(&entry.path);
-            let parent = target.parent().ok_or(PackageError::Invalid)?;
-            fs::create_dir_all(parent)?;
-            ensure_no_symlink_components(root, &entry.path)?;
-            let mut file = fs::File::create_new(&target)?;
-            file.write_all(self.files.get(&entry.path).ok_or(PackageError::Invalid)?)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(entry.mode.bits()))?;
-            }
-            file.sync_all()?;
-        }
+        self.write_tree(root)?;
         Ok(self.manifest.entries.len())
     }
 

@@ -257,6 +257,8 @@ pub enum InstallSpec {
 /// Options for `agt install`.
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
+    /// Reserve standard output for a single JSON receipt, including delegated installs.
+    pub json: bool,
     pub spec: String,
     pub catalog: Option<String>,
     pub repo: Option<String>,
@@ -298,7 +300,7 @@ pub struct InstallReport {
 /// Outcome returned by [`install_agent`].
 #[derive(Clone, Debug)]
 pub enum InstallOutcome {
-    /// Handed off live to `aegyce agent install <abs.agt>` (stdout/stderr already inherited).
+    /// Handed off live to `aegyce agent install <abs.agt>`.
     DelegatedToAegyce(InstallReport),
     /// Completed in local managed mode or `--dry-run`.
     Report(InstallReport),
@@ -1372,6 +1374,7 @@ fn finish_install(
             archive,
             existing_local_path,
             forward_allow_unsigned,
+            options.json,
         )?;
         return Ok(InstallOutcome::DelegatedToAegyce(report));
     }
@@ -1417,6 +1420,7 @@ fn handoff_to_aegyce_install(
     archive: &Archive,
     existing_local_path: Option<&Path>,
     allow_unsigned: bool,
+    json: bool,
 ) -> Result<(), PackageError> {
     let mut temp_guard = None;
     let abs_path = if let Some(local) = existing_local_path {
@@ -1444,10 +1448,10 @@ fn handoff_to_aegyce_install(
     if allow_unsigned {
         cmd.arg("--allow-unsigned");
     }
+    if json {
+        cmd.stdout(Stdio::null());
+    }
     let status = cmd
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
         .status()
         .map_err(|err| invalid(format!("failed to execute {}: {err}", aegyce_bin.display())))?;
 

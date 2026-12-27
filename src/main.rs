@@ -3,16 +3,16 @@
 
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use agt::{
-    AGT_VERSION, PackageError,
-    archive::{Archive, assemble_unsigned, manifest_for},
-    crypto::{TrustStore, sign_archive, verify_archive_signature},
-    guard::{bounded_read, read_tree},
+    AGT_VERSION,
+    archive::Archive,
+    crypto::{TrustStore, TrustVerification, sign_archive, verify_archive_signature},
+    guard::bounded_read,
     init::{InitOptions, scaffold_package},
     install::{
         InstallOptions, InstallOutcome, InstallReport, InstallTarget, ListReport, RemoveReport,
@@ -23,7 +23,7 @@ use agt::{
         AddRepoOptions, ConfigPaths, RepoListReport, RepoMutationReport, add_repo, list_repos,
         remove_repo, set_repo_enabled,
     },
-    spec::{AgentDescriptor, AgentKind, AgentManifest, DESCRIPTOR},
+    spec::{AgentKind, AgentManifest},
     zip::MAX_ARCHIVE,
 };
 use clap::{Parser, Subcommand, ValueEnum};
@@ -54,16 +54,6 @@ impl From<KindArg> for AgentKind {
             KindArg::General => Self::General,
             KindArg::Collaboration => Self::Collaboration,
             KindArg::Domain => Self::Domain,
-        }
-    }
-}
-
-impl KindArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Collaboration => "collaboration",
-            Self::Domain => "domain",
         }
     }
 }
@@ -360,10 +350,20 @@ struct MemorySchemaSummary {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            return if error.print().is_ok() {
+                ExitCode::from(error.exit_code() as u8)
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("agt: {err}");
+            let _ = writeln!(io::stderr().lock(), "agt: {err}");
             ExitCode::FAILURE
         }
     }
@@ -382,19 +382,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             allow_unsigned,
             dry_run,
             json,
-        } => cmd_install(
-            InstallOptions {
-                spec,
-                catalog,
-                repo,
-                trust_dir,
-                target: target.map(Into::into),
-                dir,
-                allow_unsigned,
-                dry_run,
-            },
+        } => cmd_install(InstallOptions {
             json,
-        ),
+            spec,
+            catalog,
+            repo,
+            trust_dir,
+            target: target.map(Into::into),
+            dir,
+            allow_unsigned,
+            dry_run,
+        }),
         Command::Search {
             query,
             catalog,
@@ -405,7 +403,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             &query,
             catalog.as_deref(),
             repo.as_deref(),
-            kind.map(KindArg::as_str),
+            kind.map(|v| AgentKind::from(v).as_str()),
             json,
         ),
         Command::List { target, dir, json } => {
@@ -444,14 +442,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => batch(&input, json, |path| {
             let summary = verify_file(path, trust_dir.as_deref())?;
             if !json {
-                print_verify(path, &summary);
+                print_verify(path, &summary)?;
             }
             Ok(summary)
         }),
         Command::Inspect { input, json } => batch(&input, json, |path| {
             let summary = inspect_file(path)?;
             if !json {
-                print_inspect(&summary);
+                print_inspect(&summary)?;
             }
             Ok(summary)
         }),
@@ -472,18 +470,21 @@ fn cmd_init(
     python_minor: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let options = InitOptions {
-        name: name.clone(),
-        namespace: namespace.clone(),
+        name,
+        namespace,
         display_name,
         kind,
         python_minor,
     };
     let created = scaffold_package(dir, &options)?;
-    println!(
-        "initialized {} ({namespace}/{name}, {} files)",
+    writeln!(
+        io::stdout().lock(),
+        "initialized {} ({}/{}, {} files)",
         dir.display(),
+        options.namespace,
+        options.name,
         created.len()
-    );
+    )?;
     Ok(())
 }
 
@@ -492,31 +493,15 @@ fn cmd_pack(
     output: &Path,
     version_override: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let files = read_tree(source_dir)?;
-    let (_, descriptor_bytes) = files
-        .get(DESCRIPTOR)
-        .ok_or_else(|| PackageError::Format(format!("missing {DESCRIPTOR}")))?;
-    let descriptor_text = std::str::from_utf8(descriptor_bytes)?;
-    let descriptor: AgentDescriptor = toml::from_str(descriptor_text)?;
-    let source = descriptor
-        .source
-        .ok_or_else(|| PackageError::Format("agent.toml must declare [source]".into()))?;
-    let version = version_override
-        .map(str::to_owned)
-        .or(descriptor.version)
-        .ok_or_else(|| {
-            PackageError::Format("version required via --version or agent.toml".into())
-        })?;
-    let manifest = manifest_for(source, version.clone(), &files)?;
-    let bytes = assemble_unsigned(&manifest, &files)?;
-    Archive::parse(&bytes)?;
-    write_atomic(output, &bytes)?;
-    println!(
+    let archive = Archive::pack(source_dir, version_override)?;
+    write_atomic(output, archive.bytes())?;
+    writeln!(
+        io::stdout().lock(),
         "packed {} (version={}, descriptor_sha256={})",
         output.display(),
-        version,
-        manifest.descriptor_sha256
-    );
+        archive.manifest.version,
+        archive.manifest.descriptor_sha256
+    )?;
     Ok(())
 }
 
@@ -537,11 +522,12 @@ fn cmd_sign(
     let signed = sign_archive(&archive, &cert_bytes, &key_bytes, chain_bytes.as_deref())?;
     let target = output.unwrap_or(input);
     write_atomic(target, signed.bytes())?;
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "signed {} (manifest_digest={})",
         target.display(),
         signed.manifest_digest()
-    );
+    )?;
     Ok(())
 }
 
@@ -550,44 +536,42 @@ fn cmd_unpack(
     output: &Path,
     verify_trust_dir: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let archive = Archive::parse(&bounded_read(input, MAX_ARCHIVE)?)?;
-    if let Some(trust_dir) = verify_trust_dir {
-        if !archive.is_signed() {
-            return Err("package is unsigned; cannot verify against trust directory".into());
-        }
-        let store = TrustStore::from_dir(trust_dir)?;
-        verify_archive_signature(&archive, Some(&store))?;
-    } else if archive.is_signed() {
-        verify_archive_signature(&archive, None)?;
-    }
+    let (archive, _) = verified_archive(input, verify_trust_dir)?;
     let count = archive.unpack_to(output)?;
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "unpacked {} ({} {} -> {}, {} files)",
         input.display(),
         archive.descriptor_pb().agent_id,
         archive.descriptor_pb().agent_version,
         output.display(),
         count
-    );
+    )?;
     Ok(())
+}
+
+fn verified_archive(
+    input: &Path,
+    trust_dir: Option<&Path>,
+) -> Result<(Archive, Option<TrustVerification>), Box<dyn std::error::Error>> {
+    let archive = Archive::parse(&bounded_read(input, MAX_ARCHIVE)?)?;
+    let verification = if archive.is_signed() {
+        let store = trust_dir.map(TrustStore::from_dir).transpose()?;
+        Some(verify_archive_signature(&archive, store.as_ref())?)
+    } else if trust_dir.is_some() {
+        return Err("package is unsigned; cannot verify against trust directory".into());
+    } else {
+        None
+    };
+    Ok((archive, verification))
 }
 
 fn verify_file(
     input: &Path,
     trust_dir: Option<&Path>,
 ) -> Result<VerifySummary, Box<dyn std::error::Error>> {
-    let archive = Archive::parse(&bounded_read(input, MAX_ARCHIVE)?)?;
+    let (archive, verification) = verified_archive(input, trust_dir)?;
     let pb = archive.descriptor_pb();
-    let signed = archive.is_signed();
-    let (trust_verified, certified_namespace) = if signed {
-        let store = trust_dir.map(TrustStore::from_dir).transpose()?;
-        let outcome = verify_archive_signature(&archive, store.as_ref())?;
-        (outcome.trust_verified, outcome.certified_namespace)
-    } else if trust_dir.is_some() {
-        return Err("package is unsigned; cannot verify against trust directory".into());
-    } else {
-        (false, false)
-    };
     Ok(VerifySummary {
         valid: true,
         agent_id: pb.agent_id.clone(),
@@ -596,9 +580,9 @@ fn verify_file(
         source_name: pb.source_name.clone(),
         descriptor_sha256: archive.manifest.descriptor_sha256,
         tree_sha256: archive.manifest.tree_sha256,
-        signed,
-        trust_verified,
-        certified_namespace,
+        signed: verification.is_some(),
+        trust_verified: verification.is_some_and(|v| v.trust_verified),
+        certified_namespace: verification.is_some_and(|v| v.certified_namespace),
     })
 }
 
@@ -663,6 +647,12 @@ fn build_inspect_summary(
     }
 }
 
+fn print_json(value: &impl Serialize) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, value)?;
+    writeln!(out)
+}
+
 fn batch<T: Serialize>(
     paths: &[PathBuf],
     json: bool,
@@ -673,12 +663,11 @@ fn batch<T: Serialize>(
             .iter()
             .map(|path| check(path))
             .collect::<Result<Vec<_>, _>>()?;
-        let output = if let [report] = reports.as_slice() {
-            serde_json::to_string_pretty(report)?
+        if let [report] = reports.as_slice() {
+            print_json(report)?;
         } else {
-            serde_json::to_string_pretty(&reports)?
-        };
-        println!("{output}");
+            print_json(&reports)?;
+        }
     } else {
         for path in paths {
             check(path)?;
@@ -687,8 +676,10 @@ fn batch<T: Serialize>(
     Ok(())
 }
 
-fn print_verify(path: &Path, summary: &VerifySummary) {
-    println!(
+fn print_verify(path: &Path, summary: &VerifySummary) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
         "verified {} ({} {}, signed={}, trust_verified={}, certified_namespace={}, descriptor_sha256={})",
         path.display(),
         summary.agent_id,
@@ -697,36 +688,49 @@ fn print_verify(path: &Path, summary: &VerifySummary) {
         summary.trust_verified,
         summary.certified_namespace,
         summary.descriptor_sha256
-    );
+    )?;
+    Ok(())
 }
 
-fn print_inspect(summary: &InspectSummary) {
-    println!("agent_id: {}", summary.agent_id);
-    println!("name: {}", summary.name);
-    println!("kind: {}", summary.kind);
-    println!("agent_version: {}", summary.agent_version);
-    println!(
+fn print_inspect(summary: &InspectSummary) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent_id: {}", summary.agent_id)?;
+    writeln!(out, "name: {}", summary.name)?;
+    writeln!(out, "kind: {}", summary.kind)?;
+    writeln!(out, "agent_version: {}", summary.agent_version)?;
+    writeln!(
+        out,
         "source: {}/{}",
         summary.source_namespace, summary.source_name
-    );
-    println!("python_minor: {}", summary.python_minor);
-    println!("skills: {:?}", summary.skills);
-    println!("tools: {:?}", summary.tools);
-    println!("mcp_servers: {:?}", summary.mcp_servers);
-    println!("hooks: {:?}", summary.hooks);
-    println!("knowledge: {:?}", summary.knowledge);
-    println!("permissions: {:?}", summary.permissions);
+    )?;
+    writeln!(out, "python_minor: {}", summary.python_minor)?;
+    writeln!(out, "skills: {:?}", summary.skills)?;
+    writeln!(out, "tools: {:?}", summary.tools)?;
+    writeln!(out, "mcp_servers: {:?}", summary.mcp_servers)?;
+    writeln!(out, "hooks: {:?}", summary.hooks)?;
+    writeln!(out, "knowledge: {:?}", summary.knowledge)?;
+    writeln!(out, "permissions: {:?}", summary.permissions)?;
     match &summary.memory_schema {
-        Some(schema) => println!(
+        Some(schema) => writeln!(
+            out,
             "memory_schema: v{} ({} fields)",
             schema.schema_version, schema.fields
-        ),
-        None => println!("memory_schema: none"),
+        )?,
+        None => writeln!(out, "memory_schema: none")?,
     }
-    println!("entry_count: {}", summary.entry_count);
-    println!("descriptor_sha256: {}", summary.descriptor_sha256);
-    println!("tree_sha256: {}", summary.tree_sha256);
-    println!("signature_status: {}", summary.signature_status);
+    writeln!(out, "entry_count: {}", summary.entry_count)?;
+    writeln!(out, "descriptor_sha256: {}", summary.descriptor_sha256)?;
+    writeln!(out, "tree_sha256: {}", summary.tree_sha256)?;
+    writeln!(out, "signature_status: {}", summary.signature_status)?;
+    Ok(())
+}
+
+fn emit<T: Serialize>(report: &T, json: bool, text: fn(&T) -> io::Result<()>) -> io::Result<()> {
+    if json {
+        print_json(report)
+    } else {
+        text(report)
+    }
 }
 
 fn cmd_repo(action: RepoCommand) -> Result<(), Box<dyn std::error::Error>> {
@@ -734,11 +738,7 @@ fn cmd_repo(action: RepoCommand) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         RepoCommand::List { json } => {
             let report = list_repos(&paths)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_repo_list(&report);
-            }
+            emit(&report, json, print_repo_list)?;
         }
         RepoCommand::Add {
             id,
@@ -762,44 +762,29 @@ fn cmd_repo(action: RepoCommand) -> Result<(), Box<dyn std::error::Error>> {
                     system,
                 },
             )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_repo_mutation(&report);
-            }
+            emit(&report, json, print_repo_mutation)?;
         }
         RepoCommand::Remove { id, system, json } => {
             let report = remove_repo(&paths, &id, system)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_repo_mutation(&report);
-            }
+            emit(&report, json, print_repo_mutation)?;
         }
         RepoCommand::Enable { id, system, json } => {
             let report = set_repo_enabled(&paths, &id, true, system)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_repo_mutation(&report);
-            }
+            emit(&report, json, print_repo_mutation)?;
         }
         RepoCommand::Disable { id, system, json } => {
             let report = set_repo_enabled(&paths, &id, false, system)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_repo_mutation(&report);
-            }
+            emit(&report, json, print_repo_mutation)?;
         }
     }
     Ok(())
 }
 
-fn print_repo_list(report: &RepoListReport) {
+fn print_repo_list(report: &RepoListReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if report.repos.is_empty() {
-        println!("No repositories configured.");
-        return;
+        writeln!(out, "No repositories configured.")?;
+        return Ok(());
     }
     let id_w = report
         .repos
@@ -815,44 +800,41 @@ fn print_repo_list(report: &RepoListReport) {
         .max()
         .unwrap_or(4)
         .max(4);
-    println!(
+    writeln!(
+        out,
         "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  URLS / TRUST",
         "ID", "NAME", "STATUS", "PRIORITY", "SCOPE"
-    );
+    )?;
     for repo in &report.repos {
         let status = if repo.enabled { "enabled" } else { "disabled" };
         let urls = repo.urls.join(", ");
-        match &repo.trust_dir {
-            Some(trust) => println!(
-                "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  {} (trust_dir={})",
-                repo.id,
-                repo.name,
-                status,
-                repo.priority,
-                repo.scope.as_str(),
-                urls,
-                trust
-            ),
-            None => println!(
-                "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  {}",
-                repo.id,
-                repo.name,
-                status,
-                repo.priority,
-                repo.scope.as_str(),
-                urls
-            ),
-        }
+        let trust = repo
+            .trust_dir
+            .as_ref()
+            .map(|t| format!(" (trust_dir={t})"))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{:<id_w$}  {:<name_w$}  {:<8}  {:<8}  {:<7}  {urls}{trust}",
+            repo.id,
+            repo.name,
+            status,
+            repo.priority,
+            repo.scope.as_str()
+        )?;
     }
+    Ok(())
 }
 
-fn print_repo_mutation(report: &RepoMutationReport) {
+fn print_repo_mutation(report: &RepoMutationReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     let status = if report.repo.enabled {
         "enabled"
     } else {
         "disabled"
     };
-    println!(
+    writeln!(
+        out,
         "{} repo '{}' (scope={}, status={}, priority={}, file={})",
         report.action,
         report.repo.id,
@@ -860,18 +842,15 @@ fn print_repo_mutation(report: &RepoMutationReport) {
         status,
         report.repo.priority,
         report.path
-    );
+    )?;
+    Ok(())
 }
 
-fn cmd_install(options: InstallOptions, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_install(options: InstallOptions) -> Result<(), Box<dyn std::error::Error>> {
     match install_agent(&options)? {
-        InstallOutcome::DelegatedToAegyce(_) => Ok(()),
-        InstallOutcome::Report(report) => {
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_install(&report);
-            }
+        InstallOutcome::DelegatedToAegyce(_) if !options.json => Ok(()),
+        InstallOutcome::DelegatedToAegyce(report) | InstallOutcome::Report(report) => {
+            emit(&report, options.json, print_install)?;
             Ok(())
         }
     }
@@ -887,11 +866,7 @@ fn cmd_search(
     let joined = query_parts.join(" ");
     let query = (!joined.trim().is_empty()).then_some(joined.as_str());
     let report = search_repositories(&ConfigPaths::from_env(), query, kind, catalog, repo)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_search(&report);
-    }
+    emit(&report, json, print_search)?;
     Ok(())
 }
 
@@ -901,11 +876,7 @@ fn cmd_list(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(report) = list_agents(target, dir, json)? {
-        if json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print_list(&report);
-        }
+        emit(&report, json, print_list)?;
     }
     Ok(())
 }
@@ -917,15 +888,12 @@ fn cmd_remove(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let report = remove_agent(agent_id, target, dir)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_remove(&report);
-    }
+    emit(&report, json, print_remove)?;
     Ok(())
 }
 
-fn print_install(report: &InstallReport) {
+fn print_install(report: &InstallReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     let action = if report.dry_run {
         "dry-run"
     } else {
@@ -936,7 +904,8 @@ fn print_install(report: &InstallReport) {
         .as_deref()
         .or(report.aegyce_bin.as_deref())
         .unwrap_or("-");
-    println!(
+    writeln!(
+        out,
         "{action} {} {} (target={}, source={}, namespace={}, trust_verified={}, certified={}, dest={})",
         report.agent_id,
         report.version,
@@ -946,13 +915,15 @@ fn print_install(report: &InstallReport) {
         report.trust_verified,
         report.certified_namespace,
         dest
-    );
+    )?;
+    Ok(())
 }
 
-fn print_search(report: &SearchReport) {
+fn print_search(report: &SearchReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if report.agents.is_empty() {
-        println!("No matching agents found.");
-        return;
+        writeln!(out, "No matching agents found.")?;
+        return Ok(());
     }
     let id_w = report
         .agents
@@ -992,37 +963,43 @@ fn print_search(report: &SearchReport) {
             .max()
             .unwrap_or(4)
             .max(4);
-        println!(
+        writeln!(
+            out,
             "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  SUMMARY",
             "AGENT", "VERSION", "KIND", "NAMESPACE", "REPO"
-        );
+        )?;
         for agent in &report.agents {
             let summary = truncate_summary(agent.primary_summary(), 72);
             let repo = agent.repo.as_deref().unwrap_or("-");
-            println!(
+            writeln!(
+                out,
                 "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  {}",
                 agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, repo, summary
-            );
+            )?;
         }
     } else {
-        println!(
+        writeln!(
+            out,
             "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  SUMMARY",
             "AGENT", "VERSION", "KIND", "NAMESPACE"
-        );
+        )?;
         for agent in &report.agents {
             let summary = truncate_summary(agent.primary_summary(), 72);
-            println!(
+            writeln!(
+                out,
                 "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {}",
                 agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, summary
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
-fn print_list(report: &ListReport) {
+fn print_list(report: &ListReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if report.agents.is_empty() {
-        println!("No locally installed agents.");
-        return;
+        writeln!(out, "No locally installed agents.")?;
+        return Ok(());
     }
     let id_w = report
         .agents
@@ -1052,10 +1029,11 @@ fn print_list(report: &ListReport) {
         .max()
         .unwrap_or(9)
         .max(9);
-    println!(
+    writeln!(
+        out,
         "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  PATH",
         "AGENT", "VERSION", "KIND", "NAMESPACE", "TRUST"
-    );
+    )?;
     for agent in &report.agents {
         let trust_label = if agent.trust_verified && agent.certified_namespace {
             "certified"
@@ -1066,7 +1044,8 @@ fn print_list(report: &ListReport) {
         } else {
             "local-dev (unsigned)"
         };
-        println!(
+        writeln!(
+            out,
             "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  {}",
             agent.agent_id,
             agent.version,
@@ -1074,15 +1053,22 @@ fn print_list(report: &ListReport) {
             agent.publisher_namespace,
             trust_label,
             agent.install_path
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn print_remove(report: &RemoveReport) {
+fn print_remove(report: &RemoveReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     match &report.version {
-        Some(ver) => println!("removed {} {} from {}", report.agent_id, ver, report.dir),
-        None => println!("removed {} from {}", report.agent_id, report.dir),
+        Some(ver) => writeln!(
+            out,
+            "removed {} {} from {}",
+            report.agent_id, ver, report.dir
+        )?,
+        None => writeln!(out, "removed {} from {}", report.agent_id, report.dir)?,
     }
+    Ok(())
 }
 
 fn truncate_summary(text: &str, max_chars: usize) -> String {

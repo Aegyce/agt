@@ -9,7 +9,6 @@ pub mod archive;
 #[cfg(feature = "cli")]
 pub mod crypto;
 pub mod guard;
-#[cfg(feature = "cli")]
 pub mod init;
 #[cfg(feature = "cli")]
 pub mod install;
