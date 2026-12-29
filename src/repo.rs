@@ -24,7 +24,7 @@ use url::Url;
 use crate::{PackageError, guard::bounded_read, invalid};
 
 /// Primary official marketplace catalog URL.
-pub const DEFAULT_CATALOG_URL: &str = "https://aegyce.com/marketplace/catalog.json";
+pub const DEFAULT_CATALOG_URL: &str = "https://marketplace.aegyce.com/catalog.json";
 /// Fallback official marketplace catalog URL.
 pub const FALLBACK_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json";
@@ -945,7 +945,7 @@ mod tests {
         ] {
             assert!(validate_repo_id(bad).is_err(), "should reject {bad}");
         }
-        assert!(validate_repo_url("https://aegyce.com/marketplace/catalog.json").is_ok());
+        assert!(validate_repo_url("https://marketplace.aegyce.com/catalog.json").is_ok());
         assert!(validate_repo_url("/srv/agt/catalog.json").is_ok());
         for bad_url in [
             "",
@@ -989,7 +989,7 @@ id = "official"
 name = "System Official"
 enabled = true
 priority = 20
-urls = ["https://aegyce.com/marketplace/catalog.json"]
+urls = ["https://marketplace.aegyce.com/catalog.json"]
 trust_dir = "/etc/aegyce-runtime/publishers"
 "#,
         )

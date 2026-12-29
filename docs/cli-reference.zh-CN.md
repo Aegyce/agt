@@ -19,7 +19,7 @@
 
 `agt` 采用类DNF的分层配置体系（优先级由低到高）：
 
-1. **内置默认源（`official`）**：仅当系统与用户目录均未定义 `id = "official"` 时启用。主地址为 `https://aegyce.com/marketplace/catalog.json`，备选地址为 `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`，`priority = 10`。
+1. **内置默认源（`official`）**：仅当系统与用户目录均未定义 `id = "official"` 时启用。主地址为 `https://marketplace.aegyce.com/catalog.json`，备选地址为 `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`，`priority = 10`。
 2. **系统级配置**：`/etc/agt/agt.toml` 与 `/etc/agt/repos.d/*.toml`（按文件名字典序加载；Aegyce OS出厂预置 `/etc/agt/agt.toml` 与 `/etc/agt/repos.d/official.toml`）。
 3. **用户级配置**：`${XDG_CONFIG_HOME:-~/.config}/agt/config.toml` 与 `${XDG_CONFIG_HOME:-~/.config}/agt/repos.d/*.toml`。同 `id` 的用户源会干净覆盖系统源，设置 `enabled = false` 可禁用对应系统源。
 4. **命令行覆盖**：`--catalog <URL_OR_PATH>`、`--repo <ID>`、`--trust-dir <DIR>` 与 `--target <TARGET>`。
@@ -41,7 +41,7 @@ name = "Aegyce Official Marketplace"
 enabled = true
 priority = 10   # 0..=9999，数值越小优先级越高
 urls = [
-  "https://aegyce.com/marketplace/catalog.json",
+  "https://marketplace.aegyce.com/catalog.json",
   "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json",
 ]
 trust_dir = "/etc/aegyce-runtime/publishers" # 可选，单源独立信任目录

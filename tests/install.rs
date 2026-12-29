@@ -1043,8 +1043,8 @@ fn mock_aegyce_cli_bin_handoff_verifies_exact_invocation_and_cleanup() {
 fn remote_url_guardrails_reject_insecure_or_credentialed_catalogs() {
     let tmp = tempfile::tempdir().unwrap();
     for bad in [
-        "http://aegyce.com/marketplace/catalog.json",
-        "https://user:pass@aegyce.com/marketplace/catalog.json",
+        "http://marketplace.aegyce.com/catalog.json",
+        "https://user:pass@marketplace.aegyce.com/catalog.json",
         "file:///etc/passwd",
     ] {
         let out = agt_cmd_isolated(tmp.path())

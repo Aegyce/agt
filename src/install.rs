@@ -1717,7 +1717,7 @@ mod tests {
 
     #[test]
     fn remote_https_url_guardrails() {
-        assert!(validate_remote_https_url("https://aegyce.com/marketplace/catalog.json").is_ok());
+        assert!(validate_remote_https_url("https://marketplace.aegyce.com/catalog.json").is_ok());
         assert!(
             validate_remote_https_url(
                 "https://objects.githubusercontent.com/release/aesy-1.0.agt?sig=abc&exp=123"
@@ -1725,7 +1725,7 @@ mod tests {
             .is_ok()
         );
         for bad in [
-            "http://aegyce.com/marketplace/catalog.json",
+            "http://marketplace.aegyce.com/catalog.json",
             "https://user:pass@aegyce.com/catalog.json",
             "https://user@aegyce.com/catalog.json",
             "file:///etc/passwd",

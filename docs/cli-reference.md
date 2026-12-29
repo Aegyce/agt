@@ -19,7 +19,7 @@ Exit status is `0` on success and non-zero (`1`) on validation, cryptographic, o
 
 `agt` uses a DNF-style configuration hierarchy (lowest to highest precedence):
 
-1. **Built-in default (`official`)**: Used only when no repository file defines `id = "official"`. Primary URL `https://aegyce.com/marketplace/catalog.json`, fallback `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`, `priority = 10`.
+1. **Built-in default (`official`)**: Used only when no repository file defines `id = "official"`. Primary URL `https://marketplace.aegyce.com/catalog.json`, fallback `https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json`, `priority = 10`.
 2. **System configuration**: `/etc/agt/agt.toml` and `/etc/agt/repos.d/*.toml` (sorted lexicographically; Aegyce OS ships default `/etc/agt/agt.toml` and `/etc/agt/repos.d/official.toml`).
 3. **User configuration**: `${XDG_CONFIG_HOME:-~/.config}/agt/config.toml` and `${XDG_CONFIG_HOME:-~/.config}/agt/repos.d/*.toml`. A user repository with the same `id` overrides the system definition (`enabled = false` disables a system repository cleanly).
 4. **CLI overrides**: `--catalog <URL_OR_PATH>`, `--repo <ID>`, `--trust-dir <DIR>`, and `--target <TARGET>`.
@@ -41,7 +41,7 @@ name = "Aegyce Official Marketplace"
 enabled = true
 priority = 10   # 0..=9999; lower numbers take precedence
 urls = [
-  "https://aegyce.com/marketplace/catalog.json",
+  "https://marketplace.aegyce.com/catalog.json",
   "https://raw.githubusercontent.com/Aegyce/aegyce-marketplace/main/catalog.json",
 ]
 trust_dir = "/etc/aegyce-runtime/publishers" # optional per-repo trust dir
