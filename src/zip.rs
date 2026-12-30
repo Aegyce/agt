@@ -80,15 +80,6 @@ pub const LARGE_ARCHIVE_WARN_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of entries in an `.agt` archive.
 pub const MAX_ENTRIES: usize = 2048;
 
-/// Unbounded sentinel retained only for existing downstream callers passing a limit to
-/// `guard::bounded_read` or checking `len > MAX_ARCHIVE`; `agt` itself enforces no hard `.agt`
-/// archive size ceiling.
-///
-/// Uses `usize::MAX / 2` (8 EiB on 64-bit) instead of `usize::MAX` so downstream `usize`
-/// comparisons such as `len > MAX_ARCHIVE` or `len <= MAX_ARCHIVE` do not trigger
-/// `clippy::absurd_extreme_comparisons` under `-D warnings`.
-pub const MAX_ARCHIVE: usize = usize::MAX / 2;
-
 /// Maximum per-entry decompression ratio enforced for entries larger than [`MIN_RATIO_CHECK_BYTES`].
 const MAX_RATIO: u64 = 100;
 /// Entries up to 1 MiB uncompressed are exempt from the expansion-ratio guard so small sparse
@@ -1041,19 +1032,4 @@ pub fn write<'a>(
     let zip = cursor.into_inner();
     AgtReader::open(Cursor::new(&zip))?;
     Ok(zip)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::MAX_ARCHIVE;
-
-    #[test]
-    fn max_archive_sentinel_avoids_extreme_comparison_lint() {
-        let probe: usize = 64 * 1024 * 1024;
-        assert!(probe <= MAX_ARCHIVE);
-        let exceeds = probe > MAX_ARCHIVE;
-        assert!(!exceeds);
-        let sentinel: usize = MAX_ARCHIVE;
-        assert!(sentinel < usize::MAX);
-    }
 }

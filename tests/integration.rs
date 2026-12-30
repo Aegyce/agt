@@ -34,6 +34,8 @@ fn agt_bin() -> PathBuf {
 }
 
 struct TestPki {
+    issuer: Issuer<'static, KeyPair>,
+    direct_profile: CertificateParams,
     ca_pem: String,
     inter_pem: String,
     leaf_pem: String,
@@ -146,6 +148,8 @@ fn build_test_pki(namespace: &str) -> TestPki {
         ca_crl_revoking_direct_pem: make_crl(&ca_issuer, Some(4004)),
         inter_crl_pem: make_crl(&inter_issuer, None),
         inter_crl_revoking_leaf_pem: make_crl(&inter_issuer, Some(3003)),
+        direct_profile: direct_params,
+        issuer: Issuer::new(ca_params, ca_key),
     }
 }
 
@@ -266,20 +270,27 @@ fn full_cli_round_trip_init_pack_sign_verify_inspect_unpack() {
     assert!(!fail_unsigned.success());
 
     // 5. agt sign (direct) & agt sign --chain (intermediate chain)
-    let status = Command::new(agt_bin())
-        .args([
-            "sign",
-            pkg_unsigned.to_str().unwrap(),
-            "--cert",
-            cert_direct.to_str().unwrap(),
-            "--key",
-            key_direct.to_str().unwrap(),
-            "--output",
-            pkg_signed.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    for (input, output) in [
+        (&pkg_unsigned, &pkg_signed),
+        (&pkg_unsigned_2, &pkg_unsigned_2),
+    ] {
+        let status = Command::new(agt_bin())
+            .arg("sign")
+            .arg(input)
+            .arg("--cert")
+            .arg(&cert_direct)
+            .arg("--key")
+            .arg(&key_direct)
+            .arg("--output")
+            .arg(output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    assert_eq!(
+        fs::read(&pkg_signed).unwrap(),
+        fs::read(&pkg_unsigned_2).unwrap()
+    );
 
     let status = Command::new(agt_bin())
         .args([
@@ -513,17 +524,61 @@ fn crl_revocation_policy_revocation_and_tamper_are_rejected() {
         .unwrap();
     assert!(verify_archive_signature(&tampered, None).is_err());
 
-    // 6. Wrong namespace certificate fails during signing
-    let wrong_pki = build_test_pki("other-ns");
-    assert!(
-        sign_archive(
-            &unsigned,
-            wrong_pki.leaf_direct_pem.as_bytes(),
-            &Zeroizing::new(wrong_pki.leaf_direct_key_pem.as_bytes().to_vec()),
-            None,
-        )
-        .is_err()
-    );
+    // Keep the key, issuer, serial and CMS constant. Only the leaf profile changes.
+    let trust = TrustStore {
+        anchors_pem: pki.ca_pem.as_bytes().to_vec(),
+        revocations_pem: Some(pki.ca_crl_pem.as_bytes().to_vec()),
+        policy: None,
+    };
+    verify_archive_signature(&signed_direct, Some(&trust)).unwrap();
+    let key = KeyPair::from_pem(&pki.leaf_direct_key_pem).unwrap();
+    let cert_path = tmp.path().join("publisher.pem");
+    let key_path = tmp.path().join("publisher.key");
+    fs::write(&key_path, &pki.leaf_direct_key_pem).unwrap();
+    let input = tmp.path().join("unsigned.agt");
+    fs::write(&input, unsigned.bytes()).unwrap();
+    for issue in ["namespace", "usage", "purpose", "authority"] {
+        let mut profile = pki.direct_profile.clone();
+        match issue {
+            "namespace" => {
+                profile.subject_alt_names = vec![SanType::URI(
+                    "urn:aegyce:publisher:other".try_into().unwrap(),
+                )]
+            }
+            "usage" => profile.key_usages = vec![KeyUsagePurpose::KeyAgreement],
+            "purpose" => profile.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth],
+            "authority" => {
+                profile.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+                profile.key_usages.push(KeyUsagePurpose::KeyCertSign);
+            }
+            _ => unreachable!(),
+        }
+        let cert = profile.signed_by(&key, &pki.issuer).unwrap();
+        let changed = unsigned
+            .signed(
+                signed_direct.file("META-INF/signature.cms").unwrap(),
+                cert.der(),
+            )
+            .unwrap();
+        for policy in [None, Some(&trust)] {
+            assert!(
+                verify_archive_signature(&changed, policy).is_err(),
+                "accepted invalid {issue}"
+            );
+        }
+        fs::write(&cert_path, cert.pem()).unwrap();
+        let result = Command::new(agt_bin())
+            .arg("sign")
+            .arg(&input)
+            .arg("--cert")
+            .arg(&cert_path)
+            .arg("--key")
+            .arg(&key_path)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "signed with invalid {issue}");
+        assert_eq!(fs::read(&input).unwrap(), unsigned.bytes());
+    }
 }
 
 #[test]
@@ -720,7 +775,7 @@ fn write_pseudo_random_png(path: &Path, total_bytes: usize) {
 }
 
 #[test]
-fn unbounded_archive_over_32mib_bypasses_bounded_cache_and_round_trips() {
+fn archive_larger_than_cache_budget_round_trips_without_eviction() {
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("big-src");
     let pkg_unsigned = tmp.path().join("big-1.0.agt");
@@ -739,8 +794,7 @@ fn unbounded_archive_over_32mib_bypasses_bounded_cache_and_round_trips() {
     )
     .unwrap();
 
-    // 36 MiB incompressible PNG payload: exceeds old 32 MiB MAX_ARCHIVE, old 35 MiB download cap,
-    // and combined in-memory footprint (36 MiB raw + 36 MiB extracted = 72 MiB) exceeds 64 MiB CACHE_BYTES.
+    // Raw plus extracted payload exceeds the cache budget, even though the file fits.
     let payload_len = 36 * 1024 * 1024;
     let png_path = src_dir.join("assets/banner.png");
     write_pseudo_random_png(&png_path, payload_len);
