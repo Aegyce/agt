@@ -154,7 +154,7 @@ enum Command {
     },
     /// Install an agent from configured repositories or a local .agt archive.
     Install {
-        /// Agent identifier (<agent_id>, <agent_id>@<X.Y>) or path to a local .agt file.
+        /// Repository UID or unique package slug (optionally @X.Y), or path to a local .agt file.
         spec: String,
         /// Marketplace catalog HTTPS URL or local catalog.json file path (overrides configured repos).
         #[arg(long)]
@@ -212,7 +212,7 @@ enum Command {
     },
     /// Remove a locally installed agent from the standalone managed directory.
     Remove {
-        /// Agent identifier slug to remove.
+        /// Installed repository UID or unambiguous package slug to remove.
         agent_id: String,
         /// Removal target: auto (detect Aegyce runtime), aegyce, or local (defaults to config default_target).
         #[arg(long, value_enum)]
@@ -997,82 +997,44 @@ fn print_search(report: &SearchReport) -> io::Result<()> {
         writeln!(out, "No matching agents found.")?;
         return Ok(());
     }
-    let id_w = report
-        .agents
-        .iter()
-        .map(|a| a.agent_id.len())
-        .max()
-        .unwrap_or(5)
-        .max(5);
-    let ver_w = report
-        .agents
-        .iter()
-        .map(|a| a.version.len())
-        .max()
-        .unwrap_or(7)
-        .max(7);
-    let kind_w = report
-        .agents
-        .iter()
-        .map(|a| a.kind.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let ns_w = report
-        .agents
-        .iter()
-        .map(|a| a.publisher_namespace.len())
-        .max()
-        .unwrap_or(9)
-        .max(9);
-    let has_repo = report.agents.iter().any(|a| a.repo.is_some());
-    if has_repo {
-        let repo_w = report
+    let width = |header: &str, field: fn(&agt::catalog::CatalogAgent) -> &str| {
+        report
             .agents
             .iter()
-            .filter_map(|a| a.repo.as_deref())
-            .map(str::len)
+            .map(|a| field(a).len())
             .max()
-            .unwrap_or(4)
-            .max(4);
+            .unwrap_or_default()
+            .max(header.len())
+    };
+    let slug_w = width("AGENT", |a| &a.package_slug);
+    let source_w = width("SOURCE", |a| a.source_label());
+    let ver_w = width("VERSION", |a| &a.version);
+    let kind_w = width("KIND", |a| &a.kind);
+    let ns_w = width("NAMESPACE", |a| &a.publisher_namespace);
+    let repo_w = width("REPO", |a| a.repo.as_deref().unwrap_or("-"));
+    writeln!(
+        out,
+        "{:<16}  {:<slug_w$}  {:<source_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  SUMMARY",
+        "UID", "AGENT", "SOURCE", "VERSION", "KIND", "NAMESPACE", "REPO"
+    )?;
+    for agent in &report.agents {
+        let prefix = if agent.is_large_package() {
+            "[⚠ >0.5 GiB] "
+        } else {
+            ""
+        };
+        let summary = truncate_summary(agent.primary_summary(), 72);
         writeln!(
             out,
-            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  SUMMARY",
-            "AGENT", "VERSION", "KIND", "NAMESPACE", "REPO"
+            "{:<16}  {:<slug_w$}  {:<source_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  {prefix}{summary}",
+            agent.agent_uid,
+            agent.package_slug,
+            agent.source_label(),
+            agent.version,
+            agent.kind,
+            agent.publisher_namespace,
+            agent.repo.as_deref().unwrap_or("-")
         )?;
-        for agent in &report.agents {
-            let prefix = if agent.is_large_package() {
-                "[⚠ >0.5 GiB] "
-            } else {
-                ""
-            };
-            let summary = truncate_summary(&format!("{prefix}{}", agent.primary_summary()), 72);
-            let repo = agent.repo.as_deref().unwrap_or("-");
-            writeln!(
-                out,
-                "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  {}",
-                agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, repo, summary
-            )?;
-        }
-    } else {
-        writeln!(
-            out,
-            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  SUMMARY",
-            "AGENT", "VERSION", "KIND", "NAMESPACE"
-        )?;
-        for agent in &report.agents {
-            let prefix = if agent.is_large_package() {
-                "[⚠ >0.5 GiB] "
-            } else {
-                ""
-            };
-            let summary = truncate_summary(&format!("{prefix}{}", agent.primary_summary()), 72);
-            writeln!(
-                out,
-                "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {}",
-                agent.agent_id, agent.version, agent.kind, agent.publisher_namespace, summary
-            )?;
-        }
     }
     Ok(())
 }
@@ -1113,8 +1075,8 @@ fn print_list(report: &ListReport) -> io::Result<()> {
         .max(9);
     writeln!(
         out,
-        "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  PATH",
-        "AGENT", "VERSION", "KIND", "NAMESPACE", "TRUST"
+        "{:<16}  {:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  PATH",
+        "UID", "AGENT", "VERSION", "KIND", "NAMESPACE", "TRUST"
     )?;
     for agent in &report.agents {
         let trust_label = if agent.trust_verified && agent.certified_namespace {
@@ -1128,7 +1090,8 @@ fn print_list(report: &ListReport) -> io::Result<()> {
         };
         writeln!(
             out,
-            "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  {}",
+            "{:<16}  {:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  {}",
+            agent.agent_uid.as_deref().unwrap_or("-"),
             agent.agent_id,
             agent.version,
             agent.kind,

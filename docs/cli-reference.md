@@ -74,7 +74,7 @@ agt repo disable <ID> [--system] [--json]
 
 ## `agt install`
 
-Install an agent from enabled repositories (`<agent_id>` or `<agent_id>@<X.Y>`) or from a local `.agt` archive path.
+Check the source repository with `agt search` and copy its UID. For example, `agt install 8dc971602a8a81da` installs AppCompat. You can also specify a two-part version or a local archive path.
 
 ```bash
 agt install <SPEC> \
@@ -90,12 +90,12 @@ agt install <SPEC> \
 
 | Argument / Flag | Required | Default | Description |
 | --- | --- | --- | --- |
-| `<SPEC>` | Yes | — | `<agent_id>`, `<agent_id>@<X.Y>`, or path to a local `.agt` file. |
+| `<SPEC>` | Yes | — | `<agent_uid>`, `<agent_uid>@<X.Y>`, or path to a local `.agt` file. |
 | `--catalog <URL_OR_PATH>` | No | Configured repos | Explicit credential-free HTTPS catalog URL or local `catalog.json` path (cannot be combined with `--repo`). |
 | `--repo <ID>` | No | All enabled repos | Query only the named enabled repository ID instead of all enabled repositories in `(priority, id)` order. |
 | `--trust-dir <DIR>` | No | Auto-resolved | Explicit trust directory (`publishers.pem`, optional `revocations.pem` and `policy.json`). Overrides per-repo `trust_dir`, global `trust_dir`, `/etc/aegyce-runtime/publishers/`, and the compiled-in official root CA. |
 | `--target <TARGET>` | No | Config `default_target` (`auto`) | `auto` detects an active Aegyce OS runtime (`AEGYCE_CLI_BIN` or `/run/aegyce-runtime-access-portal/login.sock` + `/usr/bin/aegyce`) and delegates to `aegyce agent install <abs.agt>`, otherwise installs into the local managed directory. `aegyce` forces runtime handoff; `local` forces standalone local installation. |
-| `--dir <DIR>` | No | `~/.local/share/agt` | Local managed directory override (`agents/<agent_id>/<version>/` + `registry.json`). |
+| `--dir <DIR>` | No | `~/.local/share/agt` | Standalone root. Repository installations use `agents/@<agent_uid>/<version>/` and local files use `agents/<agent_id>/<version>/`. Both are recorded in `registry.json`. |
 | `--allow-unsigned` | No | `false` | Permit trial-installing unsigned or uncertified **local** `.agt` files after full archive integrity and security guardrail checks. In `aegyce` target mode, forwards `--allow-unsigned` to `aegyce agent install` where a local console administrator must confirm via password (SSH sessions are rejected). Remote/repository installs and revoked certificates are NEVER bypassed. |
 | `--dry-run` | No | `false` | Resolve, download, and verify integrity and trust without modifying disk or invoking `aegyce`. |
 | `--json` | No | `false` | Emit structured JSON output (in local mode or `--dry-run`). |
@@ -105,6 +105,10 @@ Remote/repository installs ALWAYS enforce credential-free HTTPS, bounded metadat
 ---
 
 ## `agt search`
+
+The first 16 lowercase hex digits of the SHA-256 digest of the normalized source repository URL form the `agent_uid`. The catalog's `package_slug` corresponds to the archive's `agent_id`. You can install by slug when it identifies one repository. If several repositories share a slug, choose one of the UIDs shown. A 16-digit lowercase hexadecimal selector always denotes a UID.
+
+For a mirrored release, `source_repository` determines identity and `repository` locates the release asset. Installation also checks the archive's publisher namespace, `agent_source_id`, version and declared package slug.
 
 Query enabled repositories in ascending `(priority, id)` order (or an explicit `--repo` / `--catalog`) and filter entries by free text, `kind:<kind>`, or `@<namespace>`.
 
@@ -140,7 +144,7 @@ agt list [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 ## `agt remove`
 
-Remove a locally installed agent (`agents/<agent_id>` and its entry in `registry.json`). When targeting an active Aegyce OS runtime, `agt remove` refuses to mutate system-managed agents and directs users to manage them via `aegyce` (`/agents`).
+Use `agt list` to check the UID, then remove the installation directory and its entry in `registry.json`. When targeting an active Aegyce OS runtime, `agt remove` refuses to mutate system-managed agents and directs users to manage them via `aegyce` (`/agents`).
 
 ```bash
 agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
@@ -148,7 +152,7 @@ agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 | Argument / Flag | Required | Default | Description |
 | --- | --- | --- | --- |
-| `<AGENT_ID>` | Yes | — | Agent identifier slug to remove. |
+| `<AGENT_ID>` | Yes | — | Installed repository UID or unambiguous package slug. |
 | `--target <TARGET>` | No | `auto` | `auto`, `aegyce`, or `local`. |
 | `--dir <DIR>` | No | `~/.local/share/agt` | Local managed directory override. |
 | `--json` | No | `false` | Emit structured JSON output. |

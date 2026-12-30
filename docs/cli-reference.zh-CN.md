@@ -74,7 +74,7 @@ agt repo disable <ID> [--system] [--json]
 
 ## `agt install`
 
-从已启用软件源（`<agent_id>` 或 `<agent_id>@<X.Y>`）或本地 `.agt` 归档安装Agent。
+使用`agt search`核对源码仓库，复制UID安装。例如，运行`agt install 8dc971602a8a81da`安装AppCompat。也可以指定两位版本号或本地归档路径。
 
 ```bash
 agt install <SPEC> \
@@ -90,12 +90,12 @@ agt install <SPEC> \
 
 | 参数 / 选项 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `<SPEC>` | 是 | — | `<agent_id>`、`<agent_id>@<X.Y>` 或本地 `.agt` 文件路径。 |
+| `<SPEC>` | 是 | — | `<agent_uid>`、`<agent_uid>@<X.Y>` 或本地 `.agt` 文件路径。 |
 | `--catalog <URL_OR_PATH>` | 否 | 已配置软件源 | 显式无凭据HTTPS目录地址或本地 `catalog.json` 路径（不可与 `--repo` 同时使用）。 |
 | `--repo <ID>` | 否 | 全部启用源 | 仅查询指定的已启用软件源ID，否则按 `(priority, id)` 升序依次查询与回退。 |
 | `--trust-dir <DIR>` | 否 | 自动解析 | 显式信任目录（包含 `publishers.pem` 及可选 `revocations.pem`、`policy.json`），优先级高于单源 `trust_dir`、全局 `trust_dir`、`/etc/aegyce-runtime/publishers/` 与编译内置官方根证书。 |
 | `--target <TARGET>` | 否 | 配置文件 `default_target`（默认 `auto`） | `auto` 自动检测本机Aegyce OS运行时（`AEGYCE_CLI_BIN` 或 `/run/aegyce-runtime-access-portal/login.sock` 与 `/usr/bin/aegyce`），检测到则移交 `aegyce agent install <abs.agt>`，否则安装至本地托管目录；`aegyce` 强制移交运行时；`local` 强制本地独立安装。 |
-| `--dir <DIR>` | 否 | `~/.local/share/agt` | 本地独立托管目录覆盖路径（解包至 `agents/<agent_id>/<version>/` 并原子更新 `registry.json`）。 |
+| `--dir <DIR>` | 否 | `~/.local/share/agt` | 独立安装根目录。市场包保存到`agents/@<agent_uid>/<version>/`，本地文件保存到`agents/<agent_id>/<version>/`。安装记录写入`registry.json`。 |
 | `--allow-unsigned` | 否 | `false` | 允许在通过全部归档完整性与安全守卫校验后试装未签名或未认证的**本地** `.agt` 开发包。在 `aegyce` 模式下会自动向 `aegyce agent install` 透传 `--allow-unsigned`，并须由本机控制台管理员输入密码确认（严禁SSH远程批准）。远程源安装与已吊销证书永不放行。 |
 | `--dry-run` | 否 | `false` | 执行解析、下载、SHA-256核验与信任链校验，但不写入磁盘也不调用 `aegyce`。 |
 | `--json` | 否 | `false` | 输出结构化JSON（适用于本地模式或 `--dry-run`）。 |
@@ -105,6 +105,10 @@ agt install <SPEC> \
 ---
 
 ## `agt search`
+
+`agent_uid`取规范化源码仓库地址的SHA-256摘要前16位小写十六进制字符。目录中的`package_slug`对应包内的`agent_id`。不同仓库可以同名。名称唯一时也可以按名称安装，遇到同名条目时，按提示选择仓库UID。形如16位小写十六进制数的参数按UID解析。
+
+使用发布镜像时，`source_repository`决定仓库身份，`repository`指向发布资产。安装时还会核对归档的发布者命名空间、`agent_source_id`、版本和包名。
 
 按 `(priority, id)` 升序查询已启用软件源（或显式 `--repo` / `--catalog`），支持按文本、`kind:<类型>` 与 `@<命名空间>` 筛选。
 
@@ -140,7 +144,7 @@ agt list [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 ## `agt remove`
 
-移除本地独立托管目录中的已安装 Agent（删除 `agents/<agent_id>` 并更新 `registry.json`）。在 Aegyce OS 运行时模式下会拒绝直接修改系统托管的 Agent，并提示通过 `aegyce`（`/agents`）管理以维护系统不可变与审计边界。
+用`agt list`确认UID，再移除对应的独立安装目录和`registry.json`中的记录。在 Aegyce OS 运行时模式下会拒绝直接修改系统托管的 Agent，并提示通过 `aegyce`（`/agents`）管理以维护系统不可变与审计边界。
 
 ```bash
 agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
@@ -148,7 +152,7 @@ agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 | 参数 / 选项 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `<AGENT_ID>` | 是 | — | 待移除的 Agent 标识名。 |
+| `<AGENT_ID>` | 是 | — | 已安装的仓库UID或可唯一定位的包名。 |
 | `--target <TARGET>` | 否 | `auto` | `auto`、`aegyce` 或 `local`。 |
 | `--dir <DIR>` | 否 | `~/.local/share/agt` | 本地独立托管目录覆盖路径。 |
 | `--json` | 否 | `false` | 输出结构化 JSON。 |

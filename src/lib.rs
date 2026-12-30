@@ -6,6 +6,7 @@
 //! zero-unpack inspection, safe unpacking, and source scaffolding.
 
 pub mod archive;
+pub mod catalog;
 #[cfg(feature = "cli")]
 pub mod crypto;
 pub mod guard;

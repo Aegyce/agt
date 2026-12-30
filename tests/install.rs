@@ -60,6 +60,14 @@ struct MarketplaceFixture {
     tampered_catalog_path: PathBuf,
 }
 
+fn repo_url(name: &str) -> String {
+    format!("https://github.com/acme/{name}")
+}
+
+fn uid(name: &str) -> String {
+    digest(repo_url(name).as_bytes())[..16].to_owned()
+}
+
 fn build_fixture() -> MarketplaceFixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -320,7 +328,10 @@ fn build_fixture() -> MarketplaceFixture {
         },
         "agents": [
             {
-                "agent_id": "demo-general",
+                "agent_uid": uid("demo-general"),
+                "repo_sha256": digest(repo_url("demo-general").as_bytes()),
+                "normalized_repo_url": repo_url("demo-general"),
+                "package_slug": "demo-general",
                 "display_name": "Demo General",
                 "kind": "general",
                 "version": "1.0",
@@ -338,7 +349,10 @@ fn build_fixture() -> MarketplaceFixture {
                 }
             },
             {
-                "agent_id": "demo-domain",
+                "agent_uid": uid("demo-domain"),
+                "repo_sha256": digest(repo_url("demo-domain").as_bytes()),
+                "normalized_repo_url": repo_url("demo-domain"),
+                "package_slug": "demo-domain",
                 "display_name": "Demo Domain",
                 "kind": "domain",
                 "version": "1.0",
@@ -437,7 +451,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(out.status.success());
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["count"], 1);
-    assert_eq!(report["agents"][0]["agent_id"], "demo-domain");
+    assert_eq!(report["agents"][0]["package_slug"], "demo-domain");
 
     // 3. Search with --kind flag and crisp table output
     let out = agt_cmd_isolated(&fx.root)
@@ -452,7 +466,8 @@ fn mock_catalog_search_install_list_remove_round_trip() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("AGENT"));
+    assert!(stdout.contains(&uid("demo-general")));
+    assert!(stdout.contains("acme/demo-general"));
     assert!(stdout.contains("demo-general"));
     assert!(!stdout.contains("demo-domain"));
 
@@ -511,12 +526,13 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let installed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(installed["installed"], true);
     assert_eq!(installed["agent_id"], "demo-general");
+    assert_eq!(installed["agent_uid"], uid("demo-general"));
     assert_eq!(installed["version"], "1.0");
     assert_eq!(installed["trust_verified"], true);
     assert_eq!(installed["certified_namespace"], true);
     assert!(
         local_dir
-            .join("agents/demo-general/1.0/agent.toml")
+            .join(format!("agents/@{}/1.0/agent.toml", uid("demo-general")))
             .is_file()
     );
     assert!(local_dir.join("registry.json").is_file());
@@ -588,7 +604,11 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let removed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(removed["removed"], true);
     assert_eq!(removed["agent_id"], "demo-general");
-    assert!(!local_dir.join("agents/demo-general").exists());
+    assert!(
+        !local_dir
+            .join(format!("agents/@{}", uid("demo-general")))
+            .exists()
+    );
 
     // Removing again fails
     let again = agt_cmd_isolated(&fx.root)
@@ -620,6 +640,126 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["agents"][0]["agent_id"], "demo-domain");
+}
+
+#[test]
+fn equal_slugs_have_independent_search_install_and_removal() {
+    let fx = build_fixture();
+    let mut catalog: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fx.catalog_path).unwrap()).unwrap();
+    let agents = catalog["agents"].as_array_mut().unwrap();
+    let mut second = agents[0].clone();
+    second["normalized_repo_url"] = repo_url("another-repo").into();
+    second["repo_sha256"] = digest(repo_url("another-repo").as_bytes()).into();
+    second["agent_uid"] = uid("another-repo").into();
+    agents.push(second);
+    let encoded = serde_json::to_vec(&catalog).unwrap();
+    let index = agt::catalog::Catalog::parse(&encoded).unwrap();
+    let general = &index.agents[0];
+    let domain = &index.agents[1];
+    assert_eq!(index.uid_for_source(&general.agent_source_id), None);
+    assert_eq!(
+        index.uid_for_source(&domain.agent_source_id),
+        Some(domain.agent_uid.as_str())
+    );
+    fs::write(&fx.catalog_path, encoded).unwrap();
+    let base = fx.root.join("managed");
+    let run = |args: &[&str]| {
+        let mut cmd = agt_cmd_isolated(&fx.root);
+        cmd.args(args);
+        if args[0] == "install" {
+            cmd.arg("--trust-dir").arg(&fx.trust_dir);
+        }
+        if args[0] != "remove" {
+            cmd.arg("--catalog").arg(&fx.catalog_path);
+        }
+        if args[0] != "search" {
+            cmd.args(["--target", "local", "--dir"]).arg(&base);
+        }
+        cmd.arg("--json").output().unwrap()
+    };
+    let first = uid("demo-general");
+    let other = uid("another-repo");
+    for (query, count) in [("demo-general", 2), ("acme/another-repo", 1), (&other, 1)] {
+        let hits = run(&["search", query]);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&hits.stdout).unwrap()["count"],
+            count
+        );
+    }
+    let ambiguous = run(&["install", "demo-general@1.0"]);
+    let reason = String::from_utf8(ambiguous.stderr).unwrap();
+    assert!(!ambiguous.status.success() && !base.exists());
+    for text in [&first, &other, "acme/another-repo", "acme/demo-general"] {
+        assert!(reason.contains(text), "{reason}");
+    }
+    for selector in [first.clone(), format!("{other}@1.0")] {
+        let installed = run(&["install", &selector]);
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+    }
+    assert!(!run(&["remove", "demo-general"]).status.success());
+    let path = |id: &str| base.join(format!("agents/@{id}/1.0/agent.toml"));
+    assert!(path(&first).is_file() && path(&other).is_file());
+    assert!(run(&["remove", &other]).status.success());
+    assert!(path(&first).is_file() && !path(&other).exists());
+    assert!(run(&["remove", "demo-general"]).status.success());
+    assert!(!path(&first).exists());
+}
+
+#[test]
+fn catalog_repository_and_signed_package_identities_are_checked_separately() {
+    let fx = build_fixture();
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fx.catalog_path).unwrap()).unwrap();
+    let run = |catalog: &serde_json::Value| {
+        fs::write(&fx.catalog_path, serde_json::to_vec(catalog).unwrap()).unwrap();
+        agt_cmd_isolated(&fx.root)
+            .args([
+                "install",
+                &uid("demo-general"),
+                "--trust-dir",
+                fx.trust_dir.to_str().unwrap(),
+                "--dry-run",
+                "--target",
+                "local",
+                "--catalog",
+            ])
+            .arg(&fx.catalog_path)
+            .output()
+            .unwrap()
+    };
+    for (key, value, reason) in [
+        ("agent_uid", uid("another-repo"), "repository identity"),
+        ("repo_sha256", "0".repeat(64), "repository identity"),
+        ("package_slug", "other-agent".into(), "package_slug"),
+        ("publisher_namespace", "aesy".into(), "archive namespace"),
+        ("agent_source_id", "0".repeat(64), "archive agent_source_id"),
+        ("agent_source_id", String::new(), "catalog agent_source_id"),
+    ] {
+        let mut wrong = original.clone();
+        wrong["agents"][0][key] = value.into();
+        let out = run(&wrong);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(reason),
+            "{key}: {err}"
+        );
+    }
+    let mut no_slug = original;
+    no_slug["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("package_slug");
+    let result = run(&no_slug);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[test]
@@ -729,11 +869,15 @@ fn tampered_sha256_crl_revocation_policy_revocation_and_uncertified_are_rejected
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": "aegyce-marketplace/1",
             "agents": [{
-                "agent_id": "local-dev",
+                "agent_uid": uid("local-dev"),
+                "repo_sha256": digest(repo_url("local-dev").as_bytes()),
+                "normalized_repo_url": repo_url("local-dev"),
+                "package_slug": "local-dev",
                 "display_name": "Local Dev",
                 "kind": "domain",
                 "version": "1.0",
                 "publisher_namespace": "sandbox",
+                "agent_source_id": Archive::parse_file(&fx.unsigned_pkg).unwrap().manifest.agent_source_id,
                 "distribution": "local",
                 "asset_name": fx.unsigned_pkg.file_name().unwrap().to_str().unwrap(),
                 "sha256": unsigned_sha
@@ -1180,7 +1324,7 @@ fn dnf_style_multi_repo_priority_override_disable_fallback_and_cli_management() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["agent_id"] == "demo-domain")
+        .find(|a| a["package_slug"] == "demo-domain")
         .unwrap();
     assert_eq!(domain_hit["repo"], "corp-fast");
     assert_eq!(domain_hit["summary"]["en"], "From high-priority repo");
@@ -1193,7 +1337,7 @@ fn dnf_style_multi_repo_priority_override_disable_fallback_and_cli_management() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["agent_id"] == "demo-domain")
+        .find(|a| a["package_slug"] == "demo-domain")
         .unwrap();
     assert_eq!(domain_off["repo"], "official");
     assert_eq!(domain_off["summary"]["en"], "From low-priority repo");

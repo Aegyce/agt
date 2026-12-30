@@ -2,7 +2,7 @@
 //! and local standalone agent registry management.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     io::{self, Read, Write},
@@ -22,19 +22,18 @@ use ureq::{
 use url::Url;
 
 use crate::{
-    AGT_VERSION, LARGE_ARCHIVE_WARN_BYTES, PackageError,
+    AGT_VERSION, PackageError,
     archive::{Archive, VerifiedArchiveFile},
+    catalog::{Catalog, CatalogAgent, MAX_CATALOG_BYTES},
     crypto::{PublisherPolicy, TrustStore, TrustVerification, verify_verified_file_signature},
     format_byte_size,
-    guard::{bounded_read, open_regular_file, valid_large_package_reason},
+    guard::{bounded_read, open_regular_file},
     invalid, is_large_archive,
     repo::{
         ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories,
         write_atomic_checked,
     },
-    spec::{
-        agent_id as valid_agent_id, identifier as valid_namespace, is_sha256_hex, parse_version,
-    },
+    spec::{agent_id as valid_agent_id, parse_version},
 };
 
 pub use crate::repo::{
@@ -58,14 +57,11 @@ pub const SYSTEM_LOGIN_SOCK: &str = "/run/aegyce-runtime-access-portal/login.soc
 /// Default Aegyce CLI path on Aegyce OS.
 pub const SYSTEM_AEGYCE_BIN: &str = "/usr/bin/aegyce";
 
-/// Maximum size for remote or local catalog JSON and trust files (2 MiB).
-pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum size for remote or local trust metadata files (2 MiB).
 pub const MAX_TRUST_BYTES: usize = 2 * 1024 * 1024;
 
 const MAX_REDIRECTS: usize = 5;
 const REGISTRY_SCHEMA_VERSION: &str = "agt-registry/1";
-const CATALOG_SCHEMA_VERSION: &str = "aegyce-marketplace/1";
 
 /// Origin of a loaded marketplace catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,103 +80,7 @@ pub struct LoadedCatalog {
     pub catalog: Catalog,
 }
 
-/// Marketplace `catalog.json` document.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Catalog {
-    pub schema_version: String,
-    #[serde(default)]
-    pub marketplace: Option<CatalogMarketplace>,
-    #[serde(default)]
-    pub trust: Option<CatalogTrust>,
-    #[serde(default)]
-    pub agents: Vec<CatalogAgent>,
-}
-
-/// Marketplace metadata block in `catalog.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CatalogMarketplace {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub display_name: String,
-    #[serde(default)]
-    pub website: String,
-    #[serde(default)]
-    pub repository: String,
-}
-
-/// Relative trust file pointers in `catalog.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CatalogTrust {
-    #[serde(default)]
-    pub publishers: String,
-    #[serde(default)]
-    pub revocations: String,
-    #[serde(default)]
-    pub policy: String,
-}
-
-/// Multilingual summary block in `catalog.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct LocalizedSummary {
-    #[serde(default)]
-    pub en: String,
-    #[serde(default, rename = "zh-CN")]
-    pub zh_cn: String,
-}
-
-/// Single agent release entry in `catalog.json`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CatalogAgent {
-    pub agent_id: String,
-    pub display_name: String,
-    pub kind: String,
-    pub version: String,
-    #[serde(default)]
-    pub format_version: String,
-    pub publisher_namespace: String,
-    #[serde(default)]
-    pub agent_source_id: String,
-    #[serde(default)]
-    pub python_version: String,
-    #[serde(default)]
-    pub distribution: String,
-    #[serde(default)]
-    pub repository: String,
-    #[serde(default)]
-    pub release_tag: String,
-    #[serde(default)]
-    pub asset_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_url: Option<String>,
-    pub sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub large_package_reason: Option<String>,
-    #[serde(default)]
-    pub license: String,
-    #[serde(default)]
-    pub summary: LocalizedSummary,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-}
-
 impl CatalogAgent {
-    /// Returns the primary English summary (falling back to Chinese if English is empty).
-    pub fn primary_summary(&self) -> &str {
-        if !self.summary.en.is_empty() {
-            &self.summary.en
-        } else {
-            &self.summary.zh_cn
-        }
-    }
-
-    /// Returns true when the catalog declares a package size above [`LARGE_ARCHIVE_WARN_BYTES`].
-    pub fn is_large_package(&self) -> bool {
-        self.size_bytes.is_some_and(is_large_archive)
-    }
-
     fn resolve_asset(&self, origin: &CatalogOrigin) -> Result<AssetSource, PackageError> {
         if let Some(raw) = self.download_url.as_deref() {
             if raw.starts_with("https://") {
@@ -209,7 +109,7 @@ impl CatalogAgent {
                 {
                     return Err(invalid(format!(
                         "catalog entry '{}' missing github-release coordinates",
-                        self.agent_id
+                        self.agent_uid
                     )));
                 }
                 validate_url_segment(&self.release_tag, "release_tag")?;
@@ -226,7 +126,7 @@ impl CatalogAgent {
                     if self.asset_name.is_empty() {
                         return Err(invalid(format!(
                             "local catalog entry '{}' missing asset_name",
-                            self.agent_id
+                            self.agent_uid
                         )));
                     }
                     Ok(AssetSource::LocalFile(resolve_safe_local_child(
@@ -240,7 +140,7 @@ impl CatalogAgent {
             },
             other => Err(invalid(format!(
                 "unsupported catalog distribution '{other}' for '{}'",
-                self.agent_id
+                self.agent_uid
             ))),
         }
     }
@@ -251,12 +151,12 @@ enum AssetSource {
     LocalFile(PathBuf),
 }
 
-/// Parsed user install specification (`<agent_id>`, `<agent_id>@<X.Y>`, or local `.agt` file).
+/// Parsed install target (repository UID, unique package slug, or local `.agt` file).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallSpec {
     LocalFile(PathBuf),
     Marketplace {
-        agent_id: String,
+        selector: String,
         version: Option<String>,
     },
 }
@@ -285,6 +185,9 @@ pub struct InstallReport {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_uid: Option<String>,
+    pub agent_source_id: String,
     pub agent_id: String,
     pub display_name: String,
     pub kind: String,
@@ -337,6 +240,8 @@ impl Default for LocalRegistry {
 /// Single installed agent record inside `registry.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledAgentRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_uid: Option<String>,
     pub agent_id: String,
     pub display_name: String,
     pub kind: String,
@@ -382,6 +287,8 @@ pub struct ListReport {
 pub struct RemoveReport {
     pub removed: bool,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_uid: Option<String>,
     pub agent_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -606,7 +513,7 @@ pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
     }
     if trimmed.contains("://") {
         return Err(invalid(
-            "install target must be <agent_id>, <agent_id>@<X.Y>, or a local .agt file path",
+            "install target must be an agent_uid or a unique package_slug (optionally @X.Y), or a local .agt file path",
         ));
     }
     let path = Path::new(trimmed);
@@ -618,27 +525,22 @@ pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
     if looks_like_path {
         return Ok(InstallSpec::LocalFile(path.to_path_buf()));
     }
-    if let Some((id_part, ver_part)) = trimmed.split_once('@') {
-        if ver_part.contains('@') {
-            return Err(invalid(format!("invalid agent specification: {trimmed}")));
+    let (selector, version) = match trimmed.split_once('@') {
+        Some((selector, version)) => {
+            parse_version(version)?;
+            (selector, Some(version.to_owned()))
         }
-        if !valid_agent_id(id_part) {
-            return Err(invalid(format!("invalid agent_id '{id_part}'")));
-        }
-        parse_version(ver_part)?;
-        Ok(InstallSpec::Marketplace {
-            agent_id: id_part.to_owned(),
-            version: Some(ver_part.to_owned()),
-        })
-    } else {
-        if !valid_agent_id(trimmed) {
-            return Err(invalid(format!("invalid agent_id '{trimmed}'")));
-        }
-        Ok(InstallSpec::Marketplace {
-            agent_id: trimmed.to_owned(),
-            version: None,
-        })
+        None => (trimmed, None),
+    };
+    if !valid_agent_id(selector) {
+        return Err(invalid(format!(
+            "invalid agent_uid or package_slug '{selector}'"
+        )));
     }
+    Ok(InstallSpec::Marketplace {
+        selector: selector.to_owned(),
+        version,
+    })
 }
 
 /// Loads a catalog from a configured repository by trying its `urls` in order.
@@ -705,65 +607,12 @@ fn load_single_catalog_with_timeout(
         )
     };
 
-    let catalog: Catalog = serde_json::from_slice(&bytes)
-        .map_err(|err| invalid(format!("invalid marketplace catalog JSON: {err}")))?;
-    validate_catalog(&catalog)?;
+    let catalog = Catalog::parse(&bytes)?;
     Ok(LoadedCatalog {
         origin,
         source_display,
         catalog,
     })
-}
-
-fn validate_catalog(catalog: &Catalog) -> Result<(), PackageError> {
-    if catalog.schema_version != CATALOG_SCHEMA_VERSION {
-        return Err(invalid(format!(
-            "unsupported catalog schema_version '{}'",
-            catalog.schema_version
-        )));
-    }
-    for agent in &catalog.agents {
-        if !valid_agent_id(&agent.agent_id) {
-            return Err(invalid(format!(
-                "invalid catalog agent_id '{}'",
-                agent.agent_id
-            )));
-        }
-        parse_version(&agent.version)?;
-        if !is_sha256_hex(&agent.sha256) {
-            return Err(invalid(format!(
-                "invalid catalog sha256 for '{}'",
-                agent.agent_id
-            )));
-        }
-        if !valid_namespace(&agent.publisher_namespace) {
-            return Err(invalid(format!(
-                "invalid catalog publisher_namespace '{}' for '{}'",
-                agent.publisher_namespace, agent.agent_id
-            )));
-        }
-        if let Some(reason) = agent.large_package_reason.as_deref()
-            && !valid_large_package_reason(reason)
-        {
-            return Err(invalid(format!(
-                "invalid catalog large_package_reason for '{}'",
-                agent.agent_id
-            )));
-        }
-        if let Some(size) = agent.size_bytes
-            && size > LARGE_ARCHIVE_WARN_BYTES
-            && agent
-                .large_package_reason
-                .as_deref()
-                .is_none_or(|reason| !valid_large_package_reason(reason))
-        {
-            return Err(invalid(format!(
-                "catalog entry '{}' exceeds 0.5 GiB ({size} bytes) and requires a non-empty large_package_reason",
-                agent.agent_id
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Filters catalog entries by optional `--kind` and query tokens (`text`, `kind:<k>`, `@<ns>`).
@@ -800,7 +649,9 @@ pub fn search_catalog(
                     }
                 } else {
                     let haystacks = [
-                        agent.agent_id.as_str(),
+                        agent.agent_uid.as_str(),
+                        agent.package_slug.as_str(),
+                        agent.source_label(),
                         agent.display_name.as_str(),
                         agent.kind.as_str(),
                         agent.publisher_namespace.as_str(),
@@ -859,7 +710,7 @@ pub fn search_repositories(
                 catalog_displays.push(loaded.source_display.clone());
                 let partial = search_catalog(&loaded, query, kind_filter);
                 for mut agent in partial.agents {
-                    let key = (agent.agent_id.clone(), agent.version.clone());
+                    let key = (agent.agent_uid.clone(), agent.version.clone());
                     if seen.insert(key) {
                         agent.repo = Some(repo.id.clone());
                         combined_agents.push(agent);
@@ -1161,10 +1012,10 @@ pub fn install_agent_with_paths(
     let target_bin = resolve_target_bin(effective_target)?;
 
     match spec {
-        InstallSpec::Marketplace { agent_id, version } => install_from_marketplace(
+        InstallSpec::Marketplace { selector, version } => install_from_marketplace(
             options,
             &resolved,
-            &agent_id,
+            &selector,
             version.as_deref(),
             target_bin.as_deref(),
         ),
@@ -1174,92 +1025,105 @@ pub fn install_agent_with_paths(
     }
 }
 
-fn find_catalog_match<'a>(
-    catalog: &'a Catalog,
-    agent_id: &str,
-    requested_version: Option<&str>,
-) -> Option<&'a CatalogAgent> {
-    catalog
-        .agents
-        .iter()
-        .find(|a| a.agent_id == agent_id && requested_version.is_none_or(|ver| a.version == ver))
+fn is_uid(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn install_from_marketplace(
     options: &InstallOptions,
     resolved: &ResolvedConfig,
-    agent_id: &str,
+    selector: &str,
     requested_version: Option<&str>,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
     let timeout_secs = resolved.config.timeout_secs;
-    let (loaded, repo_id, repo_trust_dir) = if let Some(catalog_source) = options.catalog.as_deref()
-    {
-        let loaded = load_single_catalog_with_timeout(catalog_source, timeout_secs)?;
-        if find_catalog_match(&loaded.catalog, agent_id, requested_version).is_none() {
-            return Err(match requested_version {
-                Some(ver) => invalid(format!(
-                    "agent '{agent_id}@{ver}' not found in marketplace catalog"
-                )),
-                None => invalid(format!(
-                    "agent '{agent_id}' not found in marketplace catalog"
-                )),
-            });
+    let by_uid = is_uid(selector);
+    let mut matched = None;
+    let mut candidates = BTreeMap::new();
+    // Repositories are ordered by priority. A slug can name several distinct
+    // repositories, whereas a UID can stop at the first matching release.
+    let mut consider = |loaded: LoadedCatalog, repo: Option<&RepoConfig>| {
+        let mut first = None;
+        for (i, agent) in loaded.catalog.agents.iter().enumerate() {
+            let key = if by_uid {
+                &agent.agent_uid
+            } else {
+                &agent.package_slug
+            };
+            if key != selector || requested_version.is_some_and(|v| agent.version != v) {
+                continue;
+            }
+            candidates.insert(agent.agent_uid.clone(), agent.source_label().to_owned());
+            first.get_or_insert(i);
         }
-        (loaded, None, None)
+        if let Some(index) = first {
+            if matched.is_none() {
+                matched = Some((
+                    loaded,
+                    index,
+                    repo.and_then(|r| r.trust_dir.clone()),
+                    repo.map(|r| r.id.clone()),
+                ));
+            }
+            return by_uid;
+        }
+        false
+    };
+    if let Some(source) = options.catalog.as_deref() {
+        consider(
+            load_single_catalog_with_timeout(source, timeout_secs)?,
+            None,
+        );
     } else {
         let selected = select_repositories(resolved, options.repo.as_deref())?;
         let mut failures = Vec::new();
-        let mut reachable = 0usize;
-        let mut matched = None;
-        for repo in selected {
+        for repo in &selected {
             match load_repo_catalog(repo, timeout_secs) {
                 Ok(loaded) => {
-                    reachable += 1;
-                    if find_catalog_match(&loaded.catalog, agent_id, requested_version).is_some() {
-                        matched = Some((loaded, Some(repo.id.clone()), repo.trust_dir.clone()));
+                    if consider(loaded, Some(repo)) {
                         break;
                     }
                 }
                 Err(err) => {
-                    eprintln!(
-                        "agt: warning: repository '{}' unavailable ({err}); trying next repository",
-                        repo.id
-                    );
+                    eprintln!("agt: warning: repository '{}' unavailable ({err})", repo.id);
                     failures.push(format!("{}: {err}", repo.id));
                 }
             }
         }
-        match matched {
-            Some(found) => found,
-            None if reachable == 0 => {
-                return Err(invalid(format!(
-                    "failed to query any enabled repository ({})",
-                    failures.join("; ")
-                )));
-            }
-            None => {
-                return Err(match requested_version {
-                    Some(ver) => invalid(format!(
-                        "agent '{agent_id}@{ver}' not found in any enabled repository"
-                    )),
-                    None => invalid(format!(
-                        "agent '{agent_id}' not found in any enabled repository"
-                    )),
-                });
-            }
+        if failures.len() == selected.len() {
+            return Err(invalid(format!(
+                "failed to query any enabled repository ({})",
+                failures.join("; ")
+            )));
         }
-    };
-
-    let entry = find_catalog_match(&loaded.catalog, agent_id, requested_version)
-        .expect("matched catalog entry must exist");
+    }
+    if candidates.len() > 1 {
+        let labels = candidates
+            .into_iter()
+            .map(|(uid, source)| format!("{uid} ({source})"))
+            .collect::<Vec<_>>();
+        return Err(invalid(format!(
+            "ambiguous package_slug '{selector}'. Install by agent_uid: {}",
+            labels.join(", ")
+        )));
+    }
+    let (loaded, index, repo_trust_dir, repo_id) = matched.ok_or_else(|| {
+        invalid(format!(
+            "agent '{}' not found in marketplace catalog",
+            options.spec
+        ))
+    })?;
+    let entry = &loaded.catalog.agents[index];
 
     if !options.json
         && let Some(sz) = entry.size_bytes
         && is_large_archive(sz)
     {
         emit_large_package_stderr_warning(
-            &entry.agent_id,
+            &entry.agent_uid,
             &entry.version,
             sz,
             entry.large_package_reason.as_deref(),
@@ -1270,7 +1134,7 @@ fn install_from_marketplace(
     let archive_path: PathBuf = match entry.resolve_asset(&loaded.origin)? {
         AssetSource::Https(url) => {
             let mut temp = tempfile::Builder::new()
-                .prefix(&format!("agt-{}-", entry.agent_id))
+                .prefix(&format!("agt-{}-", entry.agent_uid))
                 .suffix(".agt")
                 .tempfile()?;
             let (downloaded_len, downloaded_sha256) =
@@ -1278,7 +1142,7 @@ fn install_from_marketplace(
             if downloaded_sha256 != entry.sha256 {
                 return Err(invalid(format!(
                     "SHA-256 mismatch for '{}' (expected {}, got {})",
-                    entry.agent_id, entry.sha256, downloaded_sha256
+                    entry.agent_uid, entry.sha256, downloaded_sha256
                 )));
             }
             if let Some(expected_size) = entry.size_bytes
@@ -1286,7 +1150,7 @@ fn install_from_marketplace(
             {
                 return Err(invalid(format!(
                     "archive size_bytes mismatch for '{}' (expected {}, got {})",
-                    entry.agent_id, expected_size, downloaded_len
+                    entry.agent_uid, expected_size, downloaded_len
                 )));
             }
             #[cfg(unix)]
@@ -1304,53 +1168,17 @@ fn install_from_marketplace(
 
     let verified = Archive::verify_file_integrity(&archive_path)?;
     let actual_sha256 = verified.digest_hex();
-    if actual_sha256 != entry.sha256 {
-        return Err(invalid(format!(
-            "SHA-256 mismatch for '{}' (expected {}, got {})",
-            entry.agent_id, entry.sha256, actual_sha256
-        )));
-    }
-    if let Some(expected_size) = entry.size_bytes
-        && verified.archive_size != expected_size
-    {
-        return Err(invalid(format!(
-            "archive size_bytes mismatch for '{}' (expected {}, got {})",
-            entry.agent_id, expected_size, verified.archive_size
-        )));
-    }
-
-    let pb = &verified.descriptor;
-    if pb.agent_id != entry.agent_id {
-        return Err(invalid(format!(
-            "archive agent_id '{}' does not match catalog entry '{}'",
-            pb.agent_id, entry.agent_id
-        )));
-    }
-    if pb.agent_version != entry.version {
-        return Err(invalid(format!(
-            "archive version '{}' does not match catalog entry '{}'",
-            pb.agent_version, entry.version
-        )));
-    }
-    if verified.manifest.source.namespace != entry.publisher_namespace {
-        return Err(invalid(format!(
-            "archive namespace '{}' does not match catalog publisher_namespace '{}'",
-            verified.manifest.source.namespace, entry.publisher_namespace
-        )));
-    }
-    if !entry.agent_source_id.is_empty()
-        && verified.manifest.agent_source_id != entry.agent_source_id
-    {
-        return Err(invalid(format!(
-            "archive agent_source_id '{}' does not match catalog '{}'",
-            verified.manifest.agent_source_id, entry.agent_source_id
-        )));
-    }
+    entry.check_archive(
+        &actual_sha256,
+        verified.archive_size,
+        &verified.manifest,
+        &verified.descriptor,
+    )?;
     // Remote/catalog installs MUST ALWAYS be signed and verified against trusted roots.
     if !verified.signed {
         return Err(invalid(format!(
             "remote/catalog package '{}' is unsigned and cannot be installed (unsigned packages are only allowed for local .agt files with --allow-unsigned)",
-            entry.agent_id
+            entry.agent_uid
         )));
     }
 
@@ -1365,25 +1193,17 @@ fn install_from_marketplace(
     if !verification.trust_verified || !verification.certified_namespace {
         return Err(invalid(format!(
             "marketplace package '{}' publisher namespace '{}' is not certified by trust policy",
-            entry.agent_id, verified.manifest.source.namespace
+            entry.agent_uid, verified.manifest.source.namespace
         )));
     }
-
-    let large_package_reason = entry
-        .large_package_reason
-        .clone()
-        .or_else(|| verified.large_package_reason.clone());
 
     let outcome = finish_install(
         options,
         &verified,
         &archive_path,
-        &actual_sha256,
         verification,
-        "marketplace",
+        Some(entry),
         repo_id,
-        large_package_reason,
-        false,
         target_bin,
     );
     drop(downloaded_temp);
@@ -1399,7 +1219,6 @@ fn install_from_local_file(
     // Always run full streaming archive verification: ZIP reproducibility, agent.toml schema + 1.0 + Python shebang,
     // descriptor.pb byte-for-byte equivalence, and full guard.rs security checks.
     let verified = Archive::verify_file_integrity(path)?;
-    let actual_sha256 = verified.digest_hex();
     let canonical_source = fs::canonicalize(path)?;
     let effective_trust_dir = options
         .trust_dir
@@ -1463,18 +1282,13 @@ fn install_from_local_file(
         }
     };
 
-    let large_package_reason = verified.large_package_reason.clone();
-
     finish_install(
         options,
         &verified,
         &canonical_source,
-        &actual_sha256,
         verification,
-        "local-file",
         None,
-        large_package_reason,
-        true,
+        None,
         target_bin,
     )
 }
@@ -1514,26 +1328,67 @@ fn is_revocation_error(err: &PackageError) -> bool {
     msg.contains("revoked")
 }
 
-#[allow(clippy::too_many_arguments)]
+// '@' is outside the package slug alphabet. A local archive can never
+// replace a repository install merely by choosing the same agent_id.
+fn agent_root(base: &Path, id: &str, uid: Option<&str>) -> PathBuf {
+    let name = uid.map_or_else(|| id.to_owned(), |uid| format!("@{uid}"));
+    base.join("agents").join(name)
+}
+
 fn finish_install(
     options: &InstallOptions,
     verified: &VerifiedArchiveFile,
     archive_path: &Path,
-    sha256: &str,
     verification: TrustVerification,
-    source_kind: &str,
+    entry: Option<&CatalogAgent>,
     repo_id: Option<String>,
-    large_package_reason: Option<String>,
-    reuse_direct_local_path: bool,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
     let pb = &verified.descriptor;
-    let large_package_risk = verified.is_large_package();
+    let local_file = entry.is_none();
+    let mut report = InstallReport {
+        installed: !options.dry_run,
+        dry_run: options.dry_run,
+        target: if target_bin.is_some() {
+            "aegyce"
+        } else {
+            "local"
+        }
+        .to_owned(),
+        source: if local_file {
+            "local-file"
+        } else {
+            "marketplace"
+        }
+        .to_owned(),
+        repo: repo_id,
+        agent_uid: entry.map(|e| e.agent_uid.clone()),
+        agent_source_id: verified.manifest.agent_source_id.clone(),
+        agent_id: pb.agent_id.clone(),
+        display_name: pb.name.clone(),
+        kind: pb.kind.clone(),
+        version: pb.agent_version.clone(),
+        publisher_namespace: pb.source_namespace.clone(),
+        sha256: verified.digest_hex(),
+        archive_size: verified.archive_size,
+        large_package_risk: verified.is_large_package(),
+        large_package_reason: entry
+            .and_then(|e| e.large_package_reason.clone())
+            .or_else(|| verified.large_package_reason.clone()),
+        descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
+        tree_sha256: verified.manifest.tree_sha256.clone(),
+        signed: verified.signed,
+        trust_verified: verification.trust_verified,
+        certified_namespace: verification.certified_namespace,
+        install_path: None,
+        aegyce_bin: target_bin.map(|bin| bin.display().to_string()),
+        handoff_command: None,
+    };
     if let Some(aegyce_bin) = target_bin {
-        let forward_allow_unsigned = source_kind == "local-file"
+        let forward_allow_unsigned = local_file
             && options.allow_unsigned
             && (!verified.signed || !verification.certified_namespace);
-        let preview_path = if reuse_direct_local_path {
+        let preview_path = if local_file {
             archive_path.display().to_string()
         } else {
             format!("<staged:{}-{}.agt>", pb.agent_id, pb.agent_version)
@@ -1547,46 +1402,23 @@ fn finish_install(
         if forward_allow_unsigned {
             handoff_cmd.push("--allow-unsigned".to_owned());
         }
-        let report = InstallReport {
-            installed: !options.dry_run,
-            dry_run: options.dry_run,
-            target: "aegyce".to_owned(),
-            source: source_kind.to_owned(),
-            repo: repo_id,
-            agent_id: pb.agent_id.clone(),
-            display_name: pb.name.clone(),
-            kind: pb.kind.clone(),
-            version: pb.agent_version.clone(),
-            publisher_namespace: pb.source_namespace.clone(),
-            sha256: sha256.to_owned(),
-            archive_size: verified.archive_size,
-            large_package_risk,
-            large_package_reason: large_package_reason.clone(),
-            descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
-            tree_sha256: verified.manifest.tree_sha256.clone(),
-            signed: verified.signed,
-            trust_verified: verification.trust_verified,
-            certified_namespace: verification.certified_namespace,
-            install_path: None,
-            aegyce_bin: Some(aegyce_bin.display().to_string()),
-            handoff_command: Some(handoff_cmd),
-        };
+        report.handoff_command = Some(handoff_cmd);
         if options.dry_run {
             return Ok(InstallOutcome::Report(report));
         }
-        if large_package_risk && !options.json {
+        if report.large_package_risk && !options.json {
             emit_large_package_stderr_warning(
                 &pb.agent_id,
                 &pb.agent_version,
                 verified.archive_size,
-                large_package_reason.as_deref(),
+                report.large_package_reason.as_deref(),
             );
         }
         handoff_to_aegyce_install(
             aegyce_bin,
             verified,
             archive_path,
-            reuse_direct_local_path,
+            local_file,
             forward_allow_unsigned,
             options.json,
         )?;
@@ -1594,49 +1426,11 @@ fn finish_install(
     }
 
     let local_dir = resolve_local_dir(options.dir.as_deref())?;
-    let version_dir = local_dir
-        .join("agents")
-        .join(&pb.agent_id)
-        .join(&pb.agent_version);
-
-    let report = InstallReport {
-        installed: !options.dry_run,
-        dry_run: options.dry_run,
-        target: "local".to_owned(),
-        source: source_kind.to_owned(),
-        repo: repo_id,
-        agent_id: pb.agent_id.clone(),
-        display_name: pb.name.clone(),
-        kind: pb.kind.clone(),
-        version: pb.agent_version.clone(),
-        publisher_namespace: pb.source_namespace.clone(),
-        sha256: sha256.to_owned(),
-        archive_size: verified.archive_size,
-        large_package_risk,
-        large_package_reason: large_package_reason.clone(),
-        descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
-        tree_sha256: verified.manifest.tree_sha256.clone(),
-        signed: verified.signed,
-        trust_verified: verification.trust_verified,
-        certified_namespace: verification.certified_namespace,
-        install_path: Some(version_dir.display().to_string()),
-        aegyce_bin: None,
-        handoff_command: None,
-    };
-
-    if options.dry_run {
-        return Ok(InstallOutcome::Report(report));
+    let root = agent_root(&local_dir, &pb.agent_id, report.agent_uid.as_deref());
+    report.install_path = Some(root.join(&pb.agent_version).display().to_string());
+    if !options.dry_run {
+        install_into_local_dir(&local_dir, &root, verified, archive_path, &report)?;
     }
-
-    install_into_local_dir(
-        &local_dir,
-        verified,
-        archive_path,
-        sha256,
-        verification,
-        source_kind,
-        large_package_reason,
-    )?;
     Ok(InstallOutcome::Report(report))
 }
 
@@ -1695,25 +1489,23 @@ fn handoff_to_aegyce_install(
 
 fn install_into_local_dir(
     base_dir: &Path,
+    agent_root: &Path,
     verified: &VerifiedArchiveFile,
     archive_path: &Path,
-    sha256: &str,
-    verification: TrustVerification,
-    source_kind: &str,
-    large_package_reason: Option<String>,
-) -> Result<PathBuf, PackageError> {
+    report: &InstallReport,
+) -> Result<(), PackageError> {
     let pb = &verified.descriptor;
     if !valid_agent_id(&pb.agent_id) {
         return Err(invalid(format!("unsafe agent_id '{}'", pb.agent_id)));
     }
     parse_version(&pb.agent_version)?;
 
-    let agent_root = base_dir.join("agents").join(&pb.agent_id);
-    fs::create_dir_all(&agent_root)?;
+    let mut registry = load_local_registry(base_dir)?;
+    fs::create_dir_all(agent_root)?;
 
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
-        .tempdir_in(&agent_root)?;
+        .tempdir_in(agent_root)?;
     let unpacked = Archive::unpack_file_to(archive_path, staging.path())?;
     if unpacked.sha256 != verified.sha256 {
         return Err(invalid("archive changed during local installation"));
@@ -1725,7 +1517,7 @@ fn install_into_local_dir(
     let replace_result = if version_dir.exists() {
         let backup_parent = tempfile::Builder::new()
             .prefix(".backup-")
-            .tempdir_in(&agent_root)?;
+            .tempdir_in(agent_root)?;
         let backup_slot = backup_parent.path().join("prev");
         fs::rename(&version_dir, &backup_slot)?;
         match fs::rename(&staged_path, &version_dir) {
@@ -1750,30 +1542,35 @@ fn install_into_local_dir(
     };
     replace_result?;
 
-    let mut registry = load_local_registry(base_dir)?;
-    registry.agents.retain(|a| a.agent_id != pb.agent_id);
+    registry.agents.retain(|a| match &report.agent_uid {
+        Some(uid) => a.agent_uid.as_ref() != Some(uid),
+        None => a.agent_uid.is_some() || a.agent_id != pb.agent_id,
+    });
     registry.agents.push(InstalledAgentRecord {
+        agent_uid: report.agent_uid.clone(),
         agent_id: pb.agent_id.clone(),
         display_name: pb.name.clone(),
         kind: pb.kind.clone(),
         version: pb.agent_version.clone(),
         publisher_namespace: pb.source_namespace.clone(),
-        agent_source_id: verified.manifest.agent_source_id.clone(),
-        sha256: sha256.to_owned(),
+        agent_source_id: report.agent_source_id.clone(),
+        sha256: report.sha256.clone(),
         archive_size: Some(verified.archive_size),
-        large_package_reason,
-        descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
-        tree_sha256: verified.manifest.tree_sha256.clone(),
-        signed: verified.signed,
-        trust_verified: verification.trust_verified,
-        certified_namespace: verification.certified_namespace,
-        source: source_kind.to_owned(),
+        large_package_reason: report.large_package_reason.clone(),
+        descriptor_sha256: report.descriptor_sha256.clone(),
+        tree_sha256: report.tree_sha256.clone(),
+        signed: report.signed,
+        trust_verified: report.trust_verified,
+        certified_namespace: report.certified_namespace,
+        source: report.source.clone(),
         install_path: version_dir.display().to_string(),
         installed_at: current_utc_timestamp(),
     });
-    registry.agents.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+    registry
+        .agents
+        .sort_by(|a, b| (&a.agent_id, &a.agent_uid).cmp(&(&b.agent_id, &b.agent_uid)));
     save_local_registry(base_dir, &registry)?;
-    Ok(version_dir)
+    Ok(())
 }
 
 /// Lists installed agents, delegating to `aegyce agent list [--json]` when Aegyce runtime is active.
@@ -1846,13 +1643,30 @@ pub fn remove_agent(
 
     let local_dir = resolve_local_dir(dir)?;
     let mut registry = load_local_registry(&local_dir)?;
-    let agent_dir = local_dir.join("agents").join(agent_id);
-    let existing_record = registry
-        .agents
-        .iter()
-        .find(|a| a.agent_id == agent_id)
-        .cloned();
-
+    let mut matching = registry.agents.iter().enumerate().filter(|(_, row)| {
+        if is_uid(agent_id) && row.agent_uid.is_some() {
+            row.agent_uid.as_deref() == Some(agent_id)
+        } else {
+            row.agent_id == agent_id
+        }
+    });
+    let Some((index, _)) = matching.next() else {
+        return Err(invalid(format!(
+            "agent '{agent_id}' is not installed in {}",
+            local_dir.display()
+        )));
+    };
+    if matching.next().is_some() {
+        return Err(invalid(format!(
+            "ambiguous package_slug '{agent_id}'. Use an agent_uid from agt list"
+        )));
+    }
+    let record = registry.agents.remove(index);
+    if !valid_agent_id(&record.agent_id) || record.agent_uid.as_deref().is_some_and(|s| !is_uid(s))
+    {
+        return Err(invalid("invalid agent identity in registry"));
+    }
+    let agent_dir = agent_root(&local_dir, &record.agent_id, record.agent_uid.as_deref());
     let dir_exists = match fs::symlink_metadata(&agent_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1867,24 +1681,17 @@ pub fn remove_agent(
         Err(err) => return Err(err.into()),
     };
 
-    if existing_record.is_none() && !dir_exists {
-        return Err(invalid(format!(
-            "agent '{agent_id}' is not installed in {}",
-            local_dir.display()
-        )));
-    }
-
     if dir_exists {
         fs::remove_dir_all(&agent_dir)?;
     }
-    registry.agents.retain(|a| a.agent_id != agent_id);
     save_local_registry(&local_dir, &registry)?;
 
     Ok(RemoveReport {
         removed: true,
         target: "local".to_owned(),
-        agent_id: agent_id.to_owned(),
-        version: existing_record.map(|r| r.version),
+        agent_uid: record.agent_uid,
+        agent_id: record.agent_id,
+        version: Some(record.version),
         dir: local_dir.display().to_string(),
     })
 }
@@ -1976,14 +1783,14 @@ mod tests {
         assert_eq!(
             parse_install_spec("aesy").unwrap(),
             InstallSpec::Marketplace {
-                agent_id: "aesy".into(),
+                selector: "aesy".into(),
                 version: None,
             }
         );
         assert_eq!(
             parse_install_spec("app-compat@1.0").unwrap(),
             InstallSpec::Marketplace {
-                agent_id: "app-compat".into(),
+                selector: "app-compat".into(),
                 version: Some("1.0".into()),
             }
         );
