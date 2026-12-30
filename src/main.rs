@@ -2,7 +2,6 @@
 //! unpacking, searching, and installing Aegyce `.agt` agent packages.
 
 use std::{
-    fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -10,21 +9,23 @@ use std::{
 
 use agt::{
     AGT_VERSION,
-    archive::Archive,
-    crypto::{TrustStore, TrustVerification, sign_archive, verify_archive_signature},
+    archive::{Archive, InspectedArchive, VerifiedArchiveFile},
+    crypto::{
+        TrustStore, TrustVerification, sign_archive_file, verify_and_unpack_file,
+        verify_archive_file,
+    },
+    format_byte_size,
     guard::bounded_read,
     init::{InitOptions, scaffold_package},
     install::{
         InstallOptions, InstallOutcome, InstallReport, InstallTarget, ListReport, RemoveReport,
         SearchReport, install_agent, list_agents, remove_agent, search_repositories,
     },
-    proto::AgentDescriptorPb,
     repo::{
         AddRepoOptions, ConfigPaths, RepoListReport, RepoMutationReport, add_repo, list_repos,
         remove_repo, set_repo_enabled,
     },
-    spec::{AgentKind, AgentManifest},
-    zip::MAX_ARCHIVE,
+    spec::AgentKind,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -312,6 +313,10 @@ struct VerifySummary {
     agent_version: String,
     source_namespace: String,
     source_name: String,
+    archive_size: u64,
+    large_package_risk: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    large_package_reason: Option<String>,
     descriptor_sha256: String,
     tree_sha256: String,
     signed: bool,
@@ -337,6 +342,11 @@ struct InspectSummary {
     knowledge: Vec<String>,
     permissions: Vec<String>,
     memory_schema: Option<MemorySchemaSummary>,
+    archive_size: u64,
+    uncompressed_size: u64,
+    large_package_risk: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    large_package_reason: Option<String>,
     descriptor_sha256: String,
     tree_sha256: String,
     entry_count: usize,
@@ -493,15 +503,30 @@ fn cmd_pack(
     output: &Path,
     version_override: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let archive = Archive::pack(source_dir, version_override)?;
-    write_atomic(output, archive.bytes())?;
+    let verified = Archive::pack_to_file(source_dir, output, version_override)?;
+    let mut out = io::stdout().lock();
     writeln!(
-        io::stdout().lock(),
-        "packed {} (version={}, descriptor_sha256={})",
+        out,
+        "packed {} (version={}, size={}, descriptor_sha256={})",
         output.display(),
-        archive.manifest.version,
-        archive.manifest.descriptor_sha256
+        verified.manifest.version,
+        format_byte_size(verified.archive_size),
+        verified.manifest.descriptor_sha256
     )?;
+    if verified.is_large_package() {
+        writeln!(
+            out,
+            "⚠ Large package risk (>0.5 GiB): {}",
+            format_byte_size(verified.archive_size)
+        )?;
+        match verified.large_package_reason.as_deref() {
+            Some(reason) => writeln!(out, "  large_package_reason: {reason}")?,
+            None => writeln!(
+                out,
+                "  note: declare large_package_reason in agent.toml / catalog.json before publishing"
+            )?,
+        }
+    }
     Ok(())
 }
 
@@ -512,16 +537,19 @@ fn cmd_sign(
     chain_path: Option<&Path>,
     output: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let archive_bytes = bounded_read(input, MAX_ARCHIVE)?;
-    let archive = Archive::parse(&archive_bytes)?;
     let cert_bytes = bounded_read(cert_path, 256 * 1024)?;
     let key_bytes = Zeroizing::new(bounded_read(key_path, 256 * 1024)?);
     let chain_bytes = chain_path
         .map(|path| bounded_read(path, 512 * 1024))
         .transpose()?;
-    let signed = sign_archive(&archive, &cert_bytes, &key_bytes, chain_bytes.as_deref())?;
     let target = output.unwrap_or(input);
-    write_atomic(target, signed.bytes())?;
+    let signed = sign_archive_file(
+        input,
+        target,
+        &cert_bytes,
+        &key_bytes,
+        chain_bytes.as_deref(),
+    )?;
     writeln!(
         io::stdout().lock(),
         "signed {} (manifest_digest={})",
@@ -536,16 +564,16 @@ fn cmd_unpack(
     output: &Path,
     verify_trust_dir: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (archive, _) = verified_archive(input, verify_trust_dir)?;
-    let count = archive.unpack_to(output)?;
+    let store = verify_trust_dir.map(TrustStore::from_dir).transpose()?;
+    let (verified, _) = verify_and_unpack_file(input, output, store.as_ref())?;
     writeln!(
         io::stdout().lock(),
         "unpacked {} ({} {} -> {}, {} files)",
         input.display(),
-        archive.descriptor_pb().agent_id,
-        archive.descriptor_pb().agent_version,
+        verified.descriptor.agent_id,
+        verified.descriptor.agent_version,
         output.display(),
-        count
+        verified.manifest.entries.len()
     )?;
     Ok(())
 }
@@ -553,33 +581,29 @@ fn cmd_unpack(
 fn verified_archive(
     input: &Path,
     trust_dir: Option<&Path>,
-) -> Result<(Archive, Option<TrustVerification>), Box<dyn std::error::Error>> {
-    let archive = Archive::parse(&bounded_read(input, MAX_ARCHIVE)?)?;
-    let verification = if archive.is_signed() {
-        let store = trust_dir.map(TrustStore::from_dir).transpose()?;
-        Some(verify_archive_signature(&archive, store.as_ref())?)
-    } else if trust_dir.is_some() {
-        return Err("package is unsigned; cannot verify against trust directory".into());
-    } else {
-        None
-    };
-    Ok((archive, verification))
+) -> Result<(VerifiedArchiveFile, Option<TrustVerification>), Box<dyn std::error::Error>> {
+    let store = trust_dir.map(TrustStore::from_dir).transpose()?;
+    Ok(verify_archive_file(input, store.as_ref())?)
 }
 
 fn verify_file(
     input: &Path,
     trust_dir: Option<&Path>,
 ) -> Result<VerifySummary, Box<dyn std::error::Error>> {
-    let (archive, verification) = verified_archive(input, trust_dir)?;
-    let pb = archive.descriptor_pb();
+    let (verified, verification) = verified_archive(input, trust_dir)?;
+    let pb = &verified.descriptor;
+    let large_package_risk = verified.is_large_package();
     Ok(VerifySummary {
         valid: true,
         agent_id: pb.agent_id.clone(),
         agent_version: pb.agent_version.clone(),
         source_namespace: pb.source_namespace.clone(),
         source_name: pb.source_name.clone(),
-        descriptor_sha256: archive.manifest.descriptor_sha256,
-        tree_sha256: archive.manifest.tree_sha256,
+        archive_size: verified.archive_size,
+        large_package_risk,
+        large_package_reason: verified.large_package_reason,
+        descriptor_sha256: verified.manifest.descriptor_sha256,
+        tree_sha256: verified.manifest.tree_sha256,
         signed: verification.is_some(),
         trust_verified: verification.is_some_and(|v| v.trust_verified),
         certified_namespace: verification.is_some_and(|v| v.certified_namespace),
@@ -587,16 +611,13 @@ fn verify_file(
 }
 
 fn inspect_file(input: &Path) -> Result<InspectSummary, Box<dyn std::error::Error>> {
-    let bytes = bounded_read(input, MAX_ARCHIVE)?;
-    let (manifest, pb, signed) = Archive::inspect_metadata(&bytes)?;
-    Ok(build_inspect_summary(&manifest, &pb, signed))
+    let inspected = Archive::inspect_file(input)?;
+    Ok(build_inspect_summary(&inspected))
 }
 
-fn build_inspect_summary(
-    manifest: &AgentManifest,
-    pb: &AgentDescriptorPb,
-    signed: bool,
-) -> InspectSummary {
+fn build_inspect_summary(inspected: &InspectedArchive) -> InspectSummary {
+    let manifest = &inspected.manifest;
+    let pb = &inspected.descriptor;
     let skills: Vec<String> = manifest
         .entries
         .iter()
@@ -636,10 +657,14 @@ fn build_inspect_summary(
             schema_version: m.schema_version,
             fields: m.fields.len(),
         }),
+        archive_size: inspected.archive_size,
+        uncompressed_size: inspected.uncompressed_size,
+        large_package_risk: inspected.is_large_package(),
+        large_package_reason: inspected.large_package_reason.clone(),
         descriptor_sha256: manifest.descriptor_sha256.clone(),
         tree_sha256: manifest.tree_sha256.clone(),
         entry_count: manifest.entries.len(),
-        signature_status: if signed {
+        signature_status: if inspected.signed {
             "signed".into()
         } else {
             "unsigned".into()
@@ -680,15 +705,27 @@ fn print_verify(path: &Path, summary: &VerifySummary) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "verified {} ({} {}, signed={}, trust_verified={}, certified_namespace={}, descriptor_sha256={})",
+        "verified {} ({} {}, size={}, signed={}, trust_verified={}, certified_namespace={}, descriptor_sha256={})",
         path.display(),
         summary.agent_id,
         summary.agent_version,
+        format_byte_size(summary.archive_size),
         summary.signed,
         summary.trust_verified,
         summary.certified_namespace,
         summary.descriptor_sha256
     )?;
+    if summary.large_package_risk {
+        writeln!(
+            out,
+            "⚠ Large package risk (>0.5 GiB): {}",
+            format_byte_size(summary.archive_size)
+        )?;
+        match summary.large_package_reason.as_deref() {
+            Some(reason) => writeln!(out, "  large_package_reason: {reason}")?,
+            None => writeln!(out, "  large_package_reason: (not provided)")?,
+        }
+    }
     Ok(())
 }
 
@@ -718,10 +755,33 @@ fn print_inspect(summary: &InspectSummary) -> io::Result<()> {
         )?,
         None => writeln!(out, "memory_schema: none")?,
     }
+    writeln!(
+        out,
+        "archive_size: {}",
+        format_byte_size(summary.archive_size)
+    )?;
+    writeln!(
+        out,
+        "uncompressed_size: {}",
+        format_byte_size(summary.uncompressed_size)
+    )?;
     writeln!(out, "entry_count: {}", summary.entry_count)?;
     writeln!(out, "descriptor_sha256: {}", summary.descriptor_sha256)?;
     writeln!(out, "tree_sha256: {}", summary.tree_sha256)?;
     writeln!(out, "signature_status: {}", summary.signature_status)?;
+    if summary.large_package_risk {
+        writeln!(
+            out,
+            "⚠ Large package risk (>0.5 GiB): {}",
+            format_byte_size(summary.archive_size)
+        )?;
+        match summary.large_package_reason.as_deref() {
+            Some(reason) => writeln!(out, "large_package_reason: {reason}")?,
+            None => writeln!(out, "large_package_reason: (not provided)")?,
+        }
+    } else if let Some(reason) = summary.large_package_reason.as_deref() {
+        writeln!(out, "large_package_reason: {reason}")?;
+    }
     Ok(())
 }
 
@@ -906,16 +966,28 @@ fn print_install(report: &InstallReport) -> io::Result<()> {
         .unwrap_or("-");
     writeln!(
         out,
-        "{action} {} {} (target={}, source={}, namespace={}, trust_verified={}, certified={}, dest={})",
+        "{action} {} {} (target={}, source={}, namespace={}, size={}, trust_verified={}, certified={}, dest={})",
         report.agent_id,
         report.version,
         report.target,
         report.source,
         report.publisher_namespace,
+        format_byte_size(report.archive_size),
         report.trust_verified,
         report.certified_namespace,
         dest
     )?;
+    if report.large_package_risk {
+        writeln!(
+            out,
+            "⚠ Large package risk (>0.5 GiB): {}",
+            format_byte_size(report.archive_size)
+        )?;
+        match report.large_package_reason.as_deref() {
+            Some(reason) => writeln!(out, "  large_package_reason: {reason}")?,
+            None => writeln!(out, "  large_package_reason: (not provided)")?,
+        }
+    }
     Ok(())
 }
 
@@ -969,7 +1041,12 @@ fn print_search(report: &SearchReport) -> io::Result<()> {
             "AGENT", "VERSION", "KIND", "NAMESPACE", "REPO"
         )?;
         for agent in &report.agents {
-            let summary = truncate_summary(agent.primary_summary(), 72);
+            let prefix = if agent.is_large_package() {
+                "[⚠ >0.5 GiB] "
+            } else {
+                ""
+            };
+            let summary = truncate_summary(&format!("{prefix}{}", agent.primary_summary()), 72);
             let repo = agent.repo.as_deref().unwrap_or("-");
             writeln!(
                 out,
@@ -984,7 +1061,12 @@ fn print_search(report: &SearchReport) -> io::Result<()> {
             "AGENT", "VERSION", "KIND", "NAMESPACE"
         )?;
         for agent in &report.agents {
-            let summary = truncate_summary(agent.primary_summary(), 72);
+            let prefix = if agent.is_large_package() {
+                "[⚠ >0.5 GiB] "
+            } else {
+                ""
+            };
+            let summary = truncate_summary(&format!("{prefix}{}", agent.primary_summary()), 72);
             writeln!(
                 out,
                 "{:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {}",
@@ -1080,26 +1162,4 @@ fn truncate_summary(text: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(3);
     let prefix: String = single_line.chars().take(keep).collect();
     format!("{prefix}...")
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-    }
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
 }

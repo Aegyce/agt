@@ -13,6 +13,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ureq::{
     Agent,
     config::{Config, RedirectAuthHeaders},
@@ -21,12 +22,12 @@ use ureq::{
 use url::Url;
 
 use crate::{
-    AGT_VERSION, PackageError,
-    archive::Archive,
-    crypto::{PublisherPolicy, TrustStore, TrustVerification, verify_archive_signature},
-    digest,
-    guard::bounded_read,
-    invalid,
+    AGT_VERSION, LARGE_ARCHIVE_WARN_BYTES, PackageError,
+    archive::{Archive, VerifiedArchiveFile},
+    crypto::{PublisherPolicy, TrustStore, TrustVerification, verify_verified_file_signature},
+    format_byte_size,
+    guard::{bounded_read, open_regular_file, valid_large_package_reason},
+    invalid, is_large_archive,
     repo::{
         ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories,
         write_atomic_checked,
@@ -34,7 +35,6 @@ use crate::{
     spec::{
         agent_id as valid_agent_id, identifier as valid_namespace, is_sha256_hex, parse_version,
     },
-    zip::MAX_ARCHIVE,
 };
 
 pub use crate::repo::{
@@ -62,8 +62,6 @@ pub const SYSTEM_AEGYCE_BIN: &str = "/usr/bin/aegyce";
 pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum size for remote or local trust metadata files (2 MiB).
 pub const MAX_TRUST_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum download size for a remote `.agt` archive (35 MiB).
-pub const MAX_DOWNLOAD_ARCHIVE_BYTES: usize = 35 * 1024 * 1024;
 
 const MAX_REDIRECTS: usize = 5;
 const REGISTRY_SCHEMA_VERSION: &str = "agt-registry/1";
@@ -156,6 +154,10 @@ pub struct CatalogAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_url: Option<String>,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_package_reason: Option<String>,
     #[serde(default)]
     pub license: String,
     #[serde(default)]
@@ -172,6 +174,11 @@ impl CatalogAgent {
         } else {
             &self.summary.zh_cn
         }
+    }
+
+    /// Returns true when the catalog declares a package size above [`LARGE_ARCHIVE_WARN_BYTES`].
+    pub fn is_large_package(&self) -> bool {
+        self.size_bytes.is_some_and(is_large_archive)
     }
 
     fn resolve_asset(&self, origin: &CatalogOrigin) -> Result<AssetSource, PackageError> {
@@ -284,6 +291,10 @@ pub struct InstallReport {
     pub version: String,
     pub publisher_namespace: String,
     pub sha256: String,
+    pub archive_size: u64,
+    pub large_package_risk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_package_reason: Option<String>,
     pub descriptor_sha256: String,
     pub tree_sha256: String,
     pub signed: bool,
@@ -333,6 +344,10 @@ pub struct InstalledAgentRecord {
     pub publisher_namespace: String,
     pub agent_source_id: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_package_reason: Option<String>,
     pub descriptor_sha256: String,
     pub tree_sha256: String,
     pub signed: bool,
@@ -428,6 +443,91 @@ fn build_https_agent(timeout_secs: u64) -> Agent {
         .tls_config(tls)
         .build()
         .new_agent()
+}
+
+fn build_streaming_https_agent(timeout_secs: u64) -> Agent {
+    let connect_secs = timeout_secs.clamp(1, 15);
+    let io_secs = timeout_secs.max(1);
+    #[allow(deprecated)]
+    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::WebPki)
+        .unversioned_rustls_crypto_provider(crypto_provider)
+        .build();
+    Config::builder()
+        .https_only(true)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .user_agent(format!("agt/{AGT_VERSION}"))
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(io_secs)))
+        .timeout_per_read(Some(Duration::from_secs(io_secs)))
+        .tls_config(tls)
+        .build()
+        .new_agent()
+}
+
+/// Streams a remote credential-free HTTPS `.agt` archive directly to `dest` without a hard
+/// byte cap, returning `(bytes_written, sha256_hex)`.
+pub fn fetch_https_to_file_with_timeout(
+    raw_url: &str,
+    dest: &mut File,
+    timeout_secs: u64,
+) -> Result<(u64, String), PackageError> {
+    let mut current_url = validate_remote_https_url(raw_url)?;
+    let agent = build_streaming_https_agent(timeout_secs);
+
+    for hop in 0..=MAX_REDIRECTS {
+        let response = agent
+            .get(current_url.as_str())
+            .call()
+            .map_err(|err| invalid(format!("HTTPS request failed for {current_url}: {err}")))?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(invalid(format!(
+                    "too many HTTPS redirects while fetching {raw_url}"
+                )));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    invalid(format!("redirect missing Location header: {current_url}"))
+                })?;
+            let resolved = current_url
+                .join(location)
+                .map_err(|err| invalid(format!("invalid redirect target '{location}': {err}")))?;
+            current_url = validate_remote_https_url(resolved.as_str())?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(invalid(format!(
+                "HTTPS request failed with status {status} for {current_url}"
+            )));
+        }
+        let mut reader = response.into_body().into_reader();
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dest.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        dest.sync_all()?;
+        return Ok((total, format!("{:x}", hasher.finalize())));
+    }
+    Err(invalid(format!(
+        "exceeded redirect limit while fetching {raw_url}"
+    )))
 }
 
 /// Fetches a remote credential-free HTTPS resource using an explicit global timeout in seconds.
@@ -640,6 +740,26 @@ fn validate_catalog(catalog: &Catalog) -> Result<(), PackageError> {
             return Err(invalid(format!(
                 "invalid catalog publisher_namespace '{}' for '{}'",
                 agent.publisher_namespace, agent.agent_id
+            )));
+        }
+        if let Some(reason) = agent.large_package_reason.as_deref()
+            && !valid_large_package_reason(reason)
+        {
+            return Err(invalid(format!(
+                "invalid catalog large_package_reason for '{}'",
+                agent.agent_id
+            )));
+        }
+        if let Some(size) = agent.size_bytes
+            && size > LARGE_ARCHIVE_WARN_BYTES
+            && agent
+                .large_package_reason
+                .as_deref()
+                .is_none_or(|reason| !valid_large_package_reason(reason))
+        {
+            return Err(invalid(format!(
+                "catalog entry '{}' exceeds 0.5 GiB ({size} bytes) and requires a non-empty large_package_reason",
+                agent.agent_id
             )));
         }
     }
@@ -1134,25 +1254,72 @@ fn install_from_marketplace(
     let entry = find_catalog_match(&loaded.catalog, agent_id, requested_version)
         .expect("matched catalog entry must exist");
 
-    let bytes = match entry.resolve_asset(&loaded.origin)? {
-        AssetSource::Https(url) => fetch_https_bounded_with_timeout(
-            url.as_str(),
-            MAX_DOWNLOAD_ARCHIVE_BYTES,
-            timeout_secs,
-        )?,
-        AssetSource::LocalFile(path) => bounded_read(&path, MAX_DOWNLOAD_ARCHIVE_BYTES)?,
+    if !options.json
+        && let Some(sz) = entry.size_bytes
+        && is_large_archive(sz)
+    {
+        emit_large_package_stderr_warning(
+            &entry.agent_id,
+            &entry.version,
+            sz,
+            entry.large_package_reason.as_deref(),
+        );
+    }
+
+    let mut downloaded_temp: Option<tempfile::NamedTempFile> = None;
+    let archive_path: PathBuf = match entry.resolve_asset(&loaded.origin)? {
+        AssetSource::Https(url) => {
+            let mut temp = tempfile::Builder::new()
+                .prefix(&format!("agt-{}-", entry.agent_id))
+                .suffix(".agt")
+                .tempfile()?;
+            let (downloaded_len, downloaded_sha256) =
+                fetch_https_to_file_with_timeout(url.as_str(), temp.as_file_mut(), timeout_secs)?;
+            if downloaded_sha256 != entry.sha256 {
+                return Err(invalid(format!(
+                    "SHA-256 mismatch for '{}' (expected {}, got {})",
+                    entry.agent_id, entry.sha256, downloaded_sha256
+                )));
+            }
+            if let Some(expected_size) = entry.size_bytes
+                && downloaded_len != expected_size
+            {
+                return Err(invalid(format!(
+                    "archive size_bytes mismatch for '{}' (expected {}, got {})",
+                    entry.agent_id, expected_size, downloaded_len
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                temp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o644))?;
+            }
+            let path = temp.path().to_path_buf();
+            downloaded_temp = Some(temp);
+            path
+        }
+        AssetSource::LocalFile(path) => path,
     };
 
-    let actual_sha256 = digest(&bytes);
+    let verified = Archive::verify_file_integrity(&archive_path)?;
+    let actual_sha256 = verified.digest_hex();
     if actual_sha256 != entry.sha256 {
         return Err(invalid(format!(
             "SHA-256 mismatch for '{}' (expected {}, got {})",
             entry.agent_id, entry.sha256, actual_sha256
         )));
     }
+    if let Some(expected_size) = entry.size_bytes
+        && verified.archive_size != expected_size
+    {
+        return Err(invalid(format!(
+            "archive size_bytes mismatch for '{}' (expected {}, got {})",
+            entry.agent_id, expected_size, verified.archive_size
+        )));
+    }
 
-    let archive = Archive::parse(&bytes)?;
-    let pb = archive.descriptor_pb();
+    let pb = &verified.descriptor;
     if pb.agent_id != entry.agent_id {
         return Err(invalid(format!(
             "archive agent_id '{}' does not match catalog entry '{}'",
@@ -1165,22 +1332,22 @@ fn install_from_marketplace(
             pb.agent_version, entry.version
         )));
     }
-    if archive.manifest.source.namespace != entry.publisher_namespace {
+    if verified.manifest.source.namespace != entry.publisher_namespace {
         return Err(invalid(format!(
             "archive namespace '{}' does not match catalog publisher_namespace '{}'",
-            archive.manifest.source.namespace, entry.publisher_namespace
+            verified.manifest.source.namespace, entry.publisher_namespace
         )));
     }
     if !entry.agent_source_id.is_empty()
-        && archive.manifest.agent_source_id != entry.agent_source_id
+        && verified.manifest.agent_source_id != entry.agent_source_id
     {
         return Err(invalid(format!(
             "archive agent_source_id '{}' does not match catalog '{}'",
-            archive.manifest.agent_source_id, entry.agent_source_id
+            verified.manifest.agent_source_id, entry.agent_source_id
         )));
     }
     // Remote/catalog installs MUST ALWAYS be signed and verified against trusted roots.
-    if !archive.is_signed() {
+    if !verified.signed {
         return Err(invalid(format!(
             "remote/catalog package '{}' is unsigned and cannot be installed (unsigned packages are only allowed for local .agt files with --allow-unsigned)",
             entry.agent_id
@@ -1194,24 +1361,33 @@ fn install_from_marketplace(
         .or(resolved.config.trust_dir.as_deref());
     let trust_store =
         resolve_trust_store_with_timeout(effective_trust_dir, Some(&loaded), true, timeout_secs)?;
-    let verification = verify_archive_signature(&archive, Some(&trust_store))?;
+    let verification = verify_verified_file_signature(&verified, Some(&trust_store))?;
     if !verification.trust_verified || !verification.certified_namespace {
         return Err(invalid(format!(
             "marketplace package '{}' publisher namespace '{}' is not certified by trust policy",
-            entry.agent_id, archive.manifest.source.namespace
+            entry.agent_id, verified.manifest.source.namespace
         )));
     }
 
-    finish_install(
+    let large_package_reason = entry
+        .large_package_reason
+        .clone()
+        .or_else(|| verified.large_package_reason.clone());
+
+    let outcome = finish_install(
         options,
-        &archive,
+        &verified,
+        &archive_path,
         &actual_sha256,
         verification,
         "marketplace",
         repo_id,
-        None,
+        large_package_reason,
+        false,
         target_bin,
-    )
+    );
+    drop(downloaded_temp);
+    outcome
 }
 
 fn install_from_local_file(
@@ -1220,11 +1396,10 @@ fn install_from_local_file(
     path: &Path,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
-    let bytes = bounded_read(path, MAX_ARCHIVE)?;
-    let actual_sha256 = digest(&bytes);
-    // Always run full archive verification: ZIP reproducibility, agent.toml schema + 1.0 + Python shebang,
+    // Always run full streaming archive verification: ZIP reproducibility, agent.toml schema + 1.0 + Python shebang,
     // descriptor.pb byte-for-byte equivalence, and full guard.rs security checks.
-    let archive = Archive::parse(&bytes)?;
+    let verified = Archive::verify_file_integrity(path)?;
+    let actual_sha256 = verified.digest_hex();
     let canonical_source = fs::canonicalize(path)?;
     let effective_trust_dir = options
         .trust_dir
@@ -1232,25 +1407,25 @@ fn install_from_local_file(
         .or(resolved.config.trust_dir.as_deref());
     let timeout_secs = resolved.config.timeout_secs;
 
-    let verification = if archive.is_signed() {
+    let verification = if verified.signed {
         // Always verify detached CMS mathematical signature first.
-        verify_archive_signature(&archive, None)?;
+        verify_verified_file_signature(&verified, None)?;
         let trust_check = if let Some(trust_dir) = effective_trust_dir {
             TrustStore::from_dir(trust_dir)
-                .and_then(|store| verify_archive_signature(&archive, Some(&store)))
+                .and_then(|store| verify_verified_file_signature(&verified, Some(&store)))
         } else {
             resolve_trust_store_with_timeout(None, None, false, timeout_secs)
-                .and_then(|store| verify_archive_signature(&archive, Some(&store)))
+                .and_then(|store| verify_verified_file_signature(&verified, Some(&store)))
         };
         match trust_check {
             Ok(outcome) if outcome.trust_verified && outcome.certified_namespace => outcome,
             Ok(outcome) => {
                 if !options.allow_unsigned {
                     return Err(uncertified_local_hint(
-                        &archive.descriptor_pb().agent_id,
+                        &verified.descriptor.agent_id,
                         &format!(
                             "publisher namespace '{}' is not certified",
-                            archive.manifest.source.namespace
+                            verified.manifest.source.namespace
                         ),
                         target_bin.is_some(),
                     ));
@@ -1262,7 +1437,7 @@ fn install_from_local_file(
             Err(_) => {
                 if !options.allow_unsigned {
                     return Err(uncertified_local_hint(
-                        &archive.descriptor_pb().agent_id,
+                        &verified.descriptor.agent_id,
                         "package signature is not trusted by official publisher roots",
                         target_bin.is_some(),
                     ));
@@ -1277,7 +1452,7 @@ fn install_from_local_file(
         // Unsigned local developer .agt package
         if !options.allow_unsigned {
             return Err(uncertified_local_hint(
-                &archive.descriptor_pb().agent_id,
+                &verified.descriptor.agent_id,
                 "package is unsigned",
                 target_bin.is_some(),
             ));
@@ -1288,16 +1463,38 @@ fn install_from_local_file(
         }
     };
 
+    let large_package_reason = verified.large_package_reason.clone();
+
     finish_install(
         options,
-        &archive,
+        &verified,
+        &canonical_source,
         &actual_sha256,
         verification,
         "local-file",
         None,
-        Some(&canonical_source),
+        large_package_reason,
+        true,
         target_bin,
     )
+}
+
+fn emit_large_package_stderr_warning(
+    agent_id: &str,
+    version: &str,
+    size_bytes: u64,
+    reason: Option<&str>,
+) {
+    eprintln!(
+        "agt: ⚠ Large package risk (>0.5 GiB): {agent_id} {version} is {}",
+        format_byte_size(size_bytes)
+    );
+    match reason {
+        Some(text) => eprintln!("agt:   reason: {text}"),
+        None => eprintln!(
+            "agt:   reason: (not provided; review storage, bandwidth, and package contents before proceeding)"
+        ),
+    }
 }
 
 fn uncertified_local_hint(agent_id: &str, reason: &str, aegyce_target: bool) -> PackageError {
@@ -1320,22 +1517,27 @@ fn is_revocation_error(err: &PackageError) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn finish_install(
     options: &InstallOptions,
-    archive: &Archive,
+    verified: &VerifiedArchiveFile,
+    archive_path: &Path,
     sha256: &str,
     verification: TrustVerification,
     source_kind: &str,
     repo_id: Option<String>,
-    existing_local_path: Option<&Path>,
+    large_package_reason: Option<String>,
+    reuse_direct_local_path: bool,
     target_bin: Option<&Path>,
 ) -> Result<InstallOutcome, PackageError> {
-    let pb = archive.descriptor_pb();
+    let pb = &verified.descriptor;
+    let large_package_risk = verified.is_large_package();
     if let Some(aegyce_bin) = target_bin {
         let forward_allow_unsigned = source_kind == "local-file"
             && options.allow_unsigned
-            && (!archive.is_signed() || !verification.certified_namespace);
-        let preview_path = existing_local_path
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("<staged:{}-{}.agt>", pb.agent_id, pb.agent_version));
+            && (!verified.signed || !verification.certified_namespace);
+        let preview_path = if reuse_direct_local_path {
+            archive_path.display().to_string()
+        } else {
+            format!("<staged:{}-{}.agt>", pb.agent_id, pb.agent_version)
+        };
         let mut handoff_cmd = vec![
             aegyce_bin.display().to_string(),
             "agent".to_owned(),
@@ -1357,9 +1559,12 @@ fn finish_install(
             version: pb.agent_version.clone(),
             publisher_namespace: pb.source_namespace.clone(),
             sha256: sha256.to_owned(),
-            descriptor_sha256: archive.manifest.descriptor_sha256.clone(),
-            tree_sha256: archive.manifest.tree_sha256.clone(),
-            signed: archive.is_signed(),
+            archive_size: verified.archive_size,
+            large_package_risk,
+            large_package_reason: large_package_reason.clone(),
+            descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
+            tree_sha256: verified.manifest.tree_sha256.clone(),
+            signed: verified.signed,
             trust_verified: verification.trust_verified,
             certified_namespace: verification.certified_namespace,
             install_path: None,
@@ -1369,10 +1574,19 @@ fn finish_install(
         if options.dry_run {
             return Ok(InstallOutcome::Report(report));
         }
+        if large_package_risk && !options.json {
+            emit_large_package_stderr_warning(
+                &pb.agent_id,
+                &pb.agent_version,
+                verified.archive_size,
+                large_package_reason.as_deref(),
+            );
+        }
         handoff_to_aegyce_install(
             aegyce_bin,
-            archive,
-            existing_local_path,
+            verified,
+            archive_path,
+            reuse_direct_local_path,
             forward_allow_unsigned,
             options.json,
         )?;
@@ -1397,9 +1611,12 @@ fn finish_install(
         version: pb.agent_version.clone(),
         publisher_namespace: pb.source_namespace.clone(),
         sha256: sha256.to_owned(),
-        descriptor_sha256: archive.manifest.descriptor_sha256.clone(),
-        tree_sha256: archive.manifest.tree_sha256.clone(),
-        signed: archive.is_signed(),
+        archive_size: verified.archive_size,
+        large_package_risk,
+        large_package_reason: large_package_reason.clone(),
+        descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
+        tree_sha256: verified.manifest.tree_sha256.clone(),
+        signed: verified.signed,
         trust_verified: verification.trust_verified,
         certified_namespace: verification.certified_namespace,
         install_path: Some(version_dir.display().to_string()),
@@ -1411,26 +1628,36 @@ fn finish_install(
         return Ok(InstallOutcome::Report(report));
     }
 
-    install_into_local_dir(&local_dir, archive, sha256, verification, source_kind)?;
+    install_into_local_dir(
+        &local_dir,
+        verified,
+        archive_path,
+        sha256,
+        verification,
+        source_kind,
+        large_package_reason,
+    )?;
     Ok(InstallOutcome::Report(report))
 }
 
 fn handoff_to_aegyce_install(
     aegyce_bin: &Path,
-    archive: &Archive,
-    existing_local_path: Option<&Path>,
+    verified: &VerifiedArchiveFile,
+    archive_path: &Path,
+    reuse_direct_local_path: bool,
     allow_unsigned: bool,
     json: bool,
 ) -> Result<(), PackageError> {
     let mut temp_guard = None;
-    let abs_path = if let Some(local) = existing_local_path {
-        fs::canonicalize(local)?
+    let abs_path = if reuse_direct_local_path {
+        fs::canonicalize(archive_path)?
     } else {
         let mut temp = tempfile::Builder::new()
-            .prefix(&format!("agt-{}-", archive.descriptor_pb().agent_id))
+            .prefix(&format!("agt-{}-", verified.descriptor.agent_id))
             .suffix(".agt")
             .tempfile()?;
-        temp.write_all(archive.bytes())?;
+        let (mut src, _) = open_regular_file(archive_path)?;
+        io::copy(&mut src, temp.as_file_mut())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1468,12 +1695,14 @@ fn handoff_to_aegyce_install(
 
 fn install_into_local_dir(
     base_dir: &Path,
-    archive: &Archive,
+    verified: &VerifiedArchiveFile,
+    archive_path: &Path,
     sha256: &str,
     verification: TrustVerification,
     source_kind: &str,
+    large_package_reason: Option<String>,
 ) -> Result<PathBuf, PackageError> {
-    let pb = archive.descriptor_pb();
+    let pb = &verified.descriptor;
     if !valid_agent_id(&pb.agent_id) {
         return Err(invalid(format!("unsafe agent_id '{}'", pb.agent_id)));
     }
@@ -1485,7 +1714,10 @@ fn install_into_local_dir(
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
         .tempdir_in(&agent_root)?;
-    archive.unpack_to(staging.path())?;
+    let unpacked = Archive::unpack_file_to(archive_path, staging.path())?;
+    if unpacked.sha256 != verified.sha256 {
+        return Err(invalid("archive changed during local installation"));
+    }
 
     let version_dir = agent_root.join(&pb.agent_version);
     let staged_path = staging.keep();
@@ -1526,11 +1758,13 @@ fn install_into_local_dir(
         kind: pb.kind.clone(),
         version: pb.agent_version.clone(),
         publisher_namespace: pb.source_namespace.clone(),
-        agent_source_id: archive.manifest.agent_source_id.clone(),
+        agent_source_id: verified.manifest.agent_source_id.clone(),
         sha256: sha256.to_owned(),
-        descriptor_sha256: archive.manifest.descriptor_sha256.clone(),
-        tree_sha256: archive.manifest.tree_sha256.clone(),
-        signed: archive.is_signed(),
+        archive_size: Some(verified.archive_size),
+        large_package_reason,
+        descriptor_sha256: verified.manifest.descriptor_sha256.clone(),
+        tree_sha256: verified.manifest.tree_sha256.clone(),
+        signed: verified.signed,
         trust_verified: verification.trust_verified,
         certified_namespace: verification.certified_namespace,
         source: source_kind.to_owned(),

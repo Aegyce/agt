@@ -3,8 +3,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::Read,
-    path::Path,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
 };
 
 use prost::Message;
@@ -58,7 +58,21 @@ fn extension(path: &str) -> &str {
 }
 
 fn contains_bytes(data: &[u8], pattern: &[u8]) -> bool {
-    data.windows(pattern.len()).any(|v| v == pattern)
+    let Some((&first, rest)) = pattern.split_first() else {
+        return true;
+    };
+    let mut hay = data;
+    while let Some(pos) = hay.iter().position(|&b| b == first) {
+        let tail = &hay[pos + 1..];
+        if tail.len() < rest.len() {
+            return false;
+        }
+        if tail.starts_with(rest) {
+            return true;
+        }
+        hay = tail;
+    }
+    false
 }
 
 pub fn public_text(text: &str) -> bool {
@@ -122,41 +136,45 @@ fn read_only_data(path: &str, bytes: &[u8], text: bool) -> bool {
     }
 }
 
+const FORBIDDEN_SUFFIXES: &[&str] = &[
+    "so", "dll", "dylib", "exe", "o", "a", "pyc", "key", "pk8", "p8", "p12", "pfx",
+];
+const MACH_O_MAGIC: [u32; 8] = [
+    0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcefaedfe, 0xcffaedfe, 0xbebafeca, 0xcafebabf, 0xbfbafeca,
+];
+
+fn forbidden_prefix(path: &str, prefix: &[u8]) -> bool {
+    let ext = extension(path);
+    !valid_path(path)
+        || FORBIDDEN_SUFFIXES.contains(&ext.to_ascii_lowercase().as_str())
+        || prefix.starts_with(b"\x7fELF")
+        || prefix.starts_with(b"MZ")
+        || prefix.starts_with(b"!<arch>\n")
+        || prefix
+            .first_chunk::<4>()
+            .is_some_and(|magic| MACH_O_MAGIC.contains(&u32::from_be_bytes(*magic)))
+}
+
 /// Returns true if the file path or content is prohibited in an `.agt` archive
 /// (prebuilt native binaries, shared libraries, bytecode, or private keys).
 pub fn forbidden_payload(path: &str, bytes: &[u8]) -> bool {
-    const SUFFIXES: &[&str] = &[
-        "so", "dll", "dylib", "exe", "o", "a", "pyc", "key", "pk8", "p8", "p12", "pfx",
-    ];
-    const MACH_O: [u32; 8] = [
-        0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcefaedfe, 0xcffaedfe, 0xbebafeca, 0xcafebabf,
-        0xbfbafeca,
-    ];
-    let ext = extension(path);
-    !valid_path(path)
-        || SUFFIXES.contains(&ext.to_ascii_lowercase().as_str())
-        || bytes.starts_with(b"\x7fELF")
-        || bytes.starts_with(b"MZ")
-        || bytes.starts_with(b"!<arch>\n")
-        || bytes
-            .first_chunk::<4>()
-            .is_some_and(|magic| MACH_O.contains(&u32::from_be_bytes(*magic)))
+    forbidden_prefix(path, bytes)
         || contains_bytes(bytes, b"PRIVATE KEY-----")
         || contains_bytes(bytes, b"OPENSSH PRIVATE KEY")
 }
 
-/// Validates a single payload file's path, permissions, format, and content policy.
-pub fn check_file(path: &str, mode: Mode, bytes: &[u8]) -> Result<(), PackageError> {
-    if forbidden_payload(path, bytes) {
-        return Err(invalid(format!("prohibited Agent file: {path}")));
-    }
+fn check_section_policy(
+    path: &str,
+    mode: Mode,
+    prefix: &[u8],
+    text: bool,
+    first_line: Option<&str>,
+) -> Result<(), PackageError> {
     let ext = extension(path);
-    let body = std::str::from_utf8(bytes)
-        .ok()
-        .filter(|body| public_text(body));
-    let text = body.is_some();
     let read = mode == Mode::Read;
-    let script = || is_script(path) && body.is_some_and(|body| valid_interpreter_line(path, body));
+    let script = || {
+        is_script(path) && text && first_line.is_some_and(|line| valid_interpreter_line(path, line))
+    };
     let scripts = || {
         script() || text && read && matches!(ext, "json" | "toml" | "yaml" | "yml" | "txt" | "md")
     };
@@ -171,13 +189,13 @@ pub fn check_file(path: &str, mode: Mode, bytes: &[u8]) -> Result<(), PackageErr
         }
         ["skills", id, "scripts", _, ..] if identifier(id) => scripts(),
         ["skills", id, "assets", _, ..] if identifier(id) => {
-            read && read_only_data(path, bytes, text)
+            read && read_only_data(path, prefix, text)
         }
         ["memory", "schema.toml"] | ["memory", "shared", _] => read && text && ext == "toml",
         ["mcp", "mcp.toml"] => read && text,
         ["scripts" | "hooks", _, ..] | ["mcp", "servers", _, ..] => scripts(),
         ["knowledge", "index.toml"] => read && text,
-        ["knowledge" | "assets", _, ..] => read && read_only_data(path, bytes, text),
+        ["knowledge" | "assets", _, ..] => read && read_only_data(path, prefix, text),
         ["tools", id, _, ..] if identifier(id) => {
             text && (read
                 && (matches!(
@@ -206,6 +224,272 @@ pub fn check_file(path: &str, mode: Mode, bytes: &[u8]) -> Result<(), PackageErr
     Ok(())
 }
 
+/// Validates a single payload file's path, permissions, format, and content policy.
+pub fn check_file(path: &str, mode: Mode, bytes: &[u8]) -> Result<(), PackageError> {
+    if forbidden_payload(path, bytes) {
+        return Err(invalid(format!("prohibited Agent file: {path}")));
+    }
+    let body = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|body| public_text(body));
+    let first_line = body.map(|body| body.split('\n').next().unwrap_or_default());
+    check_section_policy(path, mode, bytes, body.is_some(), first_line)
+}
+
+/// Maximum size for small TOML/requirements metadata files buffered during streaming validation.
+const MAX_CONFIG_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+const FIRST_LINE_CAPTURE_LIMIT: usize = 4096;
+const SECRET_OVERLAP_BYTES: usize = 18;
+
+/// Outcome of validating a single payload file via [`StreamFileChecker`].
+pub(crate) struct CheckedStreamFile {
+    pub sha256: String,
+    pub size: u64,
+    pub config_bytes: Option<Vec<u8>>,
+    pub py_first_line: Option<Vec<u8>>,
+}
+
+/// Constant-RAM streaming equivalent of [`check_file`] + SHA-256 hashing.
+pub(crate) struct StreamFileChecker {
+    path: String,
+    mode: Mode,
+    hasher: Sha256,
+    size: u64,
+    prefix: Vec<u8>,
+    first_line: Vec<u8>,
+    first_line_done: bool,
+    secret_tail: Vec<u8>,
+    saw_secret: bool,
+    saw_nul: bool,
+    utf8_valid: bool,
+    utf8_pending: [u8; 4],
+    utf8_pending_len: usize,
+    capture_config: bool,
+    captured: Vec<u8>,
+    capture_overflow: bool,
+}
+
+impl StreamFileChecker {
+    pub(crate) fn new(path: &str, mode: Mode) -> Self {
+        let capture_config =
+            path.ends_with(".toml") || (path.starts_with("scripts/") && extension(path) == "txt");
+        Self {
+            path: path.to_owned(),
+            mode,
+            hasher: Sha256::new(),
+            size: 0,
+            prefix: Vec::with_capacity(16),
+            first_line: Vec::new(),
+            first_line_done: false,
+            secret_tail: Vec::with_capacity(SECRET_OVERLAP_BYTES),
+            saw_secret: false,
+            saw_nul: false,
+            utf8_valid: true,
+            utf8_pending: [0; 4],
+            utf8_pending_len: 0,
+            capture_config,
+            captured: Vec::new(),
+            capture_overflow: false,
+        }
+    }
+
+    fn update_utf8(&mut self, mut chunk: &[u8]) {
+        if !self.utf8_valid || chunk.is_empty() {
+            return;
+        }
+        while self.utf8_pending_len > 0 && !chunk.is_empty() {
+            self.utf8_pending[self.utf8_pending_len] = chunk[0];
+            self.utf8_pending_len += 1;
+            chunk = &chunk[1..];
+            match std::str::from_utf8(&self.utf8_pending[..self.utf8_pending_len]) {
+                Ok(_) => {
+                    self.utf8_pending_len = 0;
+                    break;
+                }
+                Err(err) if err.error_len().is_some() => {
+                    self.utf8_valid = false;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(chunk) {
+            Ok(_) => {}
+            Err(err) if err.error_len().is_some() => {
+                self.utf8_valid = false;
+            }
+            Err(err) => {
+                let rem = &chunk[err.valid_up_to()..];
+                self.utf8_pending[..rem.len()].copy_from_slice(rem);
+                self.utf8_pending_len = rem.len();
+            }
+        }
+    }
+
+    fn update_secret_scan(&mut self, chunk: &[u8]) {
+        if self.saw_secret || chunk.is_empty() {
+            return;
+        }
+        if contains_bytes(chunk, b"PRIVATE KEY-----")
+            || contains_bytes(chunk, b"OPENSSH PRIVATE KEY")
+        {
+            self.saw_secret = true;
+            return;
+        }
+        if !self.secret_tail.is_empty() {
+            let head_len = chunk.len().min(SECRET_OVERLAP_BYTES);
+            let mut bridge = [0u8; SECRET_OVERLAP_BYTES * 2];
+            let tlen = self.secret_tail.len();
+            bridge[..tlen].copy_from_slice(&self.secret_tail);
+            bridge[tlen..tlen + head_len].copy_from_slice(&chunk[..head_len]);
+            let window = &bridge[..tlen + head_len];
+            if contains_bytes(window, b"PRIVATE KEY-----")
+                || contains_bytes(window, b"OPENSSH PRIVATE KEY")
+            {
+                self.saw_secret = true;
+                return;
+            }
+        }
+        if chunk.len() >= SECRET_OVERLAP_BYTES {
+            self.secret_tail.clear();
+            self.secret_tail
+                .extend_from_slice(&chunk[chunk.len() - SECRET_OVERLAP_BYTES..]);
+        } else {
+            self.secret_tail.extend_from_slice(chunk);
+            if self.secret_tail.len() > SECRET_OVERLAP_BYTES {
+                let drop_n = self.secret_tail.len() - SECRET_OVERLAP_BYTES;
+                self.secret_tail.drain(..drop_n);
+            }
+        }
+    }
+
+    pub(crate) fn update(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.size = self.size.saturating_add(chunk.len() as u64);
+        self.hasher.update(chunk);
+
+        if self.prefix.len() < 16 {
+            let need = (16 - self.prefix.len()).min(chunk.len());
+            self.prefix.extend_from_slice(&chunk[..need]);
+        }
+        if !self.first_line_done {
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let take = pos.min(FIRST_LINE_CAPTURE_LIMIT.saturating_sub(self.first_line.len()));
+                self.first_line.extend_from_slice(&chunk[..take]);
+                self.first_line_done = true;
+            } else {
+                let take = chunk
+                    .len()
+                    .min(FIRST_LINE_CAPTURE_LIMIT.saturating_sub(self.first_line.len()));
+                self.first_line.extend_from_slice(&chunk[..take]);
+                if self.first_line.len() >= FIRST_LINE_CAPTURE_LIMIT {
+                    self.first_line_done = true;
+                }
+            }
+        }
+        if !self.saw_nul && chunk.contains(&0) {
+            self.saw_nul = true;
+        }
+        self.update_utf8(chunk);
+        self.update_secret_scan(chunk);
+        if self.capture_config && !self.capture_overflow {
+            if self.captured.len().saturating_add(chunk.len()) <= MAX_CONFIG_CAPTURE_BYTES {
+                self.captured.extend_from_slice(chunk);
+            } else {
+                self.capture_overflow = true;
+                self.captured.clear();
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Result<CheckedStreamFile, PackageError> {
+        if self.utf8_pending_len > 0 {
+            self.utf8_valid = false;
+        }
+        if self.saw_secret || forbidden_prefix(&self.path, &self.prefix) {
+            return Err(invalid(format!("prohibited Agent file: {}", self.path)));
+        }
+        if self.capture_config && self.capture_overflow {
+            return Err(invalid(format!(
+                "Agent config file exceeds metadata limit: {}",
+                self.path
+            )));
+        }
+        let text = self.utf8_valid && !self.saw_nul && !self.saw_secret;
+        let first_line = if text {
+            std::str::from_utf8(&self.first_line).ok()
+        } else {
+            None
+        };
+        check_section_policy(&self.path, self.mode, &self.prefix, text, first_line)?;
+        let py_first_line = if extension(&self.path) == "py" {
+            Some(self.first_line)
+        } else {
+            None
+        };
+        let config_bytes = if self.capture_config {
+            Some(self.captured)
+        } else {
+            None
+        };
+        Ok(CheckedStreamFile {
+            sha256: format!("{:x}", self.hasher.finalize()),
+            size: self.size,
+            config_bytes,
+            py_first_line,
+        })
+    }
+}
+
+impl Write for StreamFileChecker {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Opens a regular non-symlink file (requiring `nlink == 1` on Unix) and returns `(File, len)`.
+#[cfg(unix)]
+pub fn open_regular_file(path: &Path) -> Result<(File, u64), PackageError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(invalid("not a regular file with one link"));
+    }
+    Ok((file, metadata.len()))
+}
+
+/// Opens a regular non-symlink file and returns `(File, len)`.
+#[cfg(not(unix))]
+pub fn open_regular_file(path: &Path) -> Result<(File, u64), PackageError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
+
+/// Reads an arbitrary-size regular non-symlink file into memory.
+pub fn read_regular_file(path: &Path) -> Result<Vec<u8>, PackageError> {
+    bounded_read(path, usize::MAX)
+}
+
 /// Reads a bounded regular file without following symlinks (on Unix).
 #[cfg(unix)]
 pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, PackageError> {
@@ -232,7 +516,7 @@ pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, PackageError> 
     read_file(File::open(path)?, limit)
 }
 
-fn read_file(file: File, limit: usize) -> Result<Vec<u8>, PackageError> {
+fn read_file(mut file: File, limit: usize) -> Result<Vec<u8>, PackageError> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
     {
@@ -248,11 +532,268 @@ fn read_file(file: File, limit: usize) -> Result<Vec<u8>, PackageError> {
         }
     }
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(invalid("file size limit exceeded"));
+    if limit == usize::MAX {
+        file.read_to_end(&mut bytes)?;
+    } else {
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(invalid("file size limit exceeded"));
+        }
     }
     Ok(bytes)
+}
+
+/// Metadata entry produced by [`scan_tree_streaming`] without buffering large payloads in RAM.
+pub(crate) struct ScannedFile {
+    pub path: PathBuf,
+    pub mode: Mode,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Streamingly scanned source tree ready for deterministic `.agt` packing.
+pub(crate) struct ScannedTree {
+    pub files: BTreeMap<String, ScannedFile>,
+    pub config_bytes: BTreeMap<String, Vec<u8>>,
+    pub py_first_lines: BTreeMap<String, Vec<u8>>,
+}
+
+impl ScannedTree {
+    pub(crate) fn manifest_entries(&self) -> Vec<ManifestEntry> {
+        self.files
+            .iter()
+            .map(|(path, item)| ManifestEntry {
+                path: path.clone(),
+                mode: item.mode,
+                section: section(path).into(),
+                size: item.size,
+                sha256: item.sha256.clone(),
+            })
+            .collect()
+    }
+}
+
+fn stream_check_open_file(
+    relative: &str,
+    mode: Mode,
+    mut file: File,
+) -> Result<CheckedStreamFile, PackageError> {
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(invalid("not a regular file with one link"));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !metadata.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+    }
+    let mut checker = StreamFileChecker::new(relative, mode);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        checker.update(&buf[..n]);
+    }
+    checker.finish()
+}
+
+/// Walks an `.agt` source directory safely in constant RAM, enforcing all path,
+/// symlink, permission, and content policies without buffering large payloads.
+#[cfg(unix)]
+pub(crate) fn scan_tree_streaming(root: &Path) -> Result<ScannedTree, PackageError> {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{CWD, Dir, FileType, Mode as UnixMode, OFlags, openat};
+
+    fn walk(
+        dir_fd: &File,
+        dir_path: &Path,
+        prefix: &str,
+        tree: &mut ScannedTree,
+        count: &mut usize,
+    ) -> Result<(), PackageError> {
+        for item in Dir::read_from(dir_fd).map_err(std::io::Error::from)? {
+            let item = item.map_err(std::io::Error::from)?;
+            let file_name = item.file_name();
+            let name = file_name
+                .to_str()
+                .map_err(|_| invalid("invalid UTF-8 path in Agent tree"))?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            let relative = format!("{prefix}{name}");
+            let full_path = dir_path.join(name);
+            *count += 1;
+            if !valid_path(&relative) || *count > zip::MAX_ENTRIES * 2 {
+                return Err(invalid(format!(
+                    "invalid source tree path or entry count: {relative}"
+                )));
+            }
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            let kind = item.file_type();
+            if !matches!(
+                kind,
+                FileType::Directory | FileType::RegularFile | FileType::Unknown
+            ) {
+                return Err(invalid(format!(
+                    "Agent tree contains a symlink or special file: {relative}"
+                )));
+            }
+            let flags = if kind == FileType::Directory {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            };
+            let file = File::from(
+                openat(dir_fd, file_name, flags, UnixMode::empty())
+                    .map_err(std::io::Error::from)?,
+            );
+            let metadata = file.metadata()?;
+            if metadata.is_dir() {
+                if !relative
+                    .split('/')
+                    .next()
+                    .is_some_and(|top| ALLOWED_TOP_DIRS.contains(&top))
+                {
+                    return Err(invalid(format!("unknown Agent directory: {relative}")));
+                }
+                walk(&file, &full_path, &format!("{relative}/"), tree, count)?;
+                continue;
+            }
+            if !metadata.is_file() || tree.files.len() >= zip::MAX_ENTRIES - 3 {
+                return Err(invalid("Agent tree file type or entry count out of bounds"));
+            }
+            let mode = match metadata.mode() & 0o7777 {
+                0o644 => Mode::Read,
+                0o755 => Mode::Execute,
+                _ => {
+                    return Err(invalid(format!(
+                        "invalid source file permissions (expected 0644 or 0755): {relative}"
+                    )));
+                }
+            };
+            let checked = stream_check_open_file(&relative, mode, file)?;
+            if let Some(cfg) = checked.config_bytes {
+                tree.config_bytes.insert(relative.clone(), cfg);
+            }
+            if let Some(first_line) = checked.py_first_line {
+                tree.py_first_lines.insert(relative.clone(), first_line);
+            }
+            tree.files.insert(
+                relative,
+                ScannedFile {
+                    path: full_path,
+                    mode,
+                    size: checked.size,
+                    sha256: checked.sha256,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    let root_fd = File::from(
+        openat(
+            CWD,
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            UnixMode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let mut tree = ScannedTree {
+        files: BTreeMap::new(),
+        config_bytes: BTreeMap::new(),
+        py_first_lines: BTreeMap::new(),
+    };
+    let mut count = 0;
+    walk(&root_fd, root, "", &mut tree, &mut count)?;
+    Ok(tree)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn scan_tree_streaming(root: &Path) -> Result<ScannedTree, PackageError> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        tree: &mut ScannedTree,
+        count: &mut usize,
+    ) -> Result<(), PackageError> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid("invalid UTF-8 path in Agent tree"))?;
+            let relative = format!("{prefix}{name}");
+            *count += 1;
+            if !valid_path(&relative) || *count > zip::MAX_ENTRIES * 2 {
+                return Err(invalid(format!(
+                    "invalid source tree path or entry count: {relative}"
+                )));
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(invalid(format!(
+                    "Agent tree contains a symlink: {relative}"
+                )));
+            }
+            if meta.is_dir() {
+                if !relative
+                    .split('/')
+                    .next()
+                    .is_some_and(|top| ALLOWED_TOP_DIRS.contains(&top))
+                {
+                    return Err(invalid(format!("unknown Agent directory: {relative}")));
+                }
+                walk(&path, &format!("{relative}/"), tree, count)?;
+                continue;
+            }
+            if !meta.is_file() || tree.files.len() >= zip::MAX_ENTRIES - 3 {
+                return Err(invalid("Agent tree file type or entry count out of bounds"));
+            }
+            let mode = Mode::Read;
+            let checked = stream_check_open_file(&relative, mode, File::open(&path)?)?;
+            if let Some(cfg) = checked.config_bytes {
+                tree.config_bytes.insert(relative.clone(), cfg);
+            }
+            if let Some(first_line) = checked.py_first_line {
+                tree.py_first_lines.insert(relative.clone(), first_line);
+            }
+            tree.files.insert(
+                relative,
+                ScannedFile {
+                    path,
+                    mode,
+                    size: checked.size,
+                    sha256: checked.sha256,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    let meta = std::fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid("source path must be a non-symlink directory"));
+    }
+    let mut tree = ScannedTree {
+        files: BTreeMap::new(),
+        config_bytes: BTreeMap::new(),
+        py_first_lines: BTreeMap::new(),
+    };
+    let mut count = 0;
+    walk(root, "", &mut tree, &mut count)?;
+    Ok(tree)
 }
 
 const ALLOWED_TOP_DIRS: &[&str] = &[
@@ -279,7 +820,6 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
         root: &File,
         prefix: &str,
         files: &mut Files,
-        remaining: &mut usize,
         count: &mut usize,
     ) -> Result<(), PackageError> {
         for item in Dir::read_from(root).map_err(std::io::Error::from)? {
@@ -325,7 +865,7 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
                 {
                     return Err(invalid(format!("unknown Agent directory: {relative}")));
                 }
-                walk(&file, &format!("{relative}/"), files, remaining, count)?;
+                walk(&file, &format!("{relative}/"), files, count)?;
                 continue;
             }
             if !metadata.is_file() || files.len() >= zip::MAX_ENTRIES - 3 {
@@ -340,9 +880,8 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
                     )));
                 }
             };
-            let bytes = read_file(file, *remaining)?;
+            let bytes = read_file(file, usize::MAX)?;
             check_file(&relative, mode, &bytes)?;
-            *remaining -= bytes.len();
             files.insert(relative, (mode, bytes));
         }
         Ok(())
@@ -358,9 +897,8 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
         .map_err(std::io::Error::from)?,
     );
     let mut files = BTreeMap::new();
-    let mut remaining = zip::MAX_CONTENT;
     let mut count = 0;
-    walk(&root, "", &mut files, &mut remaining, &mut count)?;
+    walk(&root, "", &mut files, &mut count)?;
     Ok(files)
 }
 
@@ -371,7 +909,6 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
         dir: &Path,
         prefix: &str,
         files: &mut Files,
-        remaining: &mut usize,
         count: &mut usize,
     ) -> Result<(), PackageError> {
         for entry in std::fs::read_dir(dir)? {
@@ -402,16 +939,15 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
                 {
                     return Err(invalid(format!("unknown Agent directory: {relative}")));
                 }
-                walk(&path, &format!("{relative}/"), files, remaining, count)?;
+                walk(&path, &format!("{relative}/"), files, count)?;
                 continue;
             }
             if !meta.is_file() || files.len() >= zip::MAX_ENTRIES - 3 {
                 return Err(invalid("Agent tree file type or entry count out of bounds"));
             }
             let mode = Mode::Read;
-            let bytes = read_file(File::open(&path)?, *remaining)?;
+            let bytes = read_file(File::open(&path)?, usize::MAX)?;
             check_file(&relative, mode, &bytes)?;
-            *remaining -= bytes.len();
             files.insert(relative, (mode, bytes));
         }
         Ok(())
@@ -422,9 +958,8 @@ pub fn read_tree(root: &Path) -> Result<Files, PackageError> {
         return Err(invalid("source path must be a non-symlink directory"));
     }
     let mut files = BTreeMap::new();
-    let mut remaining = zip::MAX_CONTENT;
     let mut count = 0;
-    walk(root, "", &mut files, &mut remaining, &mut count)?;
+    walk(root, "", &mut files, &mut count)?;
     Ok(files)
 }
 
@@ -470,6 +1005,12 @@ fn sorted_unique(mut input: Vec<String>) -> Vec<String> {
 
 pub fn valid_text(s: &str, limit: usize) -> bool {
     !s.is_empty() && s.len() <= limit && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+/// Validates an optional `large_package_reason` explanation string (trimmed, non-empty,
+/// clean public text without control characters or secrets, at most 1024 bytes).
+pub fn valid_large_package_reason(reason: &str) -> bool {
+    valid_text(reason, 1024) && public_text(reason)
 }
 
 pub(crate) fn dependency(value: &str) -> bool {
@@ -522,6 +1063,10 @@ fn validate_configs(
         || desc.source.as_ref().is_some_and(|s| s.id().is_err())
         || !valid_text(&desc.display_name, 120)
         || !valid_text(&desc.summary, 512)
+        || desc
+            .large_package_reason
+            .as_deref()
+            .is_some_and(|reason| !valid_large_package_reason(reason))
         || !desc.icon.starts_with("assets/")
         || !exists(&desc.icon)
         || !matches!(extension(&desc.icon), "svg" | "png" | "webp")

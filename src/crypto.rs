@@ -6,9 +6,9 @@
 //! dependencies.
 
 use std::{
-    collections::BTreeSet,
-    fs::File,
-    io::{self, Read},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,9 +28,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     PackageError,
-    archive::{Archive, MAX_CHAIN},
-    digest, invalid,
-    spec::{SIGNATURE, SIGNER},
+    archive::{Archive, MAX_CHAIN, VerifiedArchiveFile},
+    digest, guard, invalid,
+    spec::{DESCRIPTOR_PB, MANIFEST, Mode, SIGNATURE, SIGNER},
+    zip::{AgtReader, AgtWriter},
 };
 
 const MAX_TRUST_FILE: u64 = 8 * 1024 * 1024;
@@ -189,6 +190,81 @@ pub fn sign_archive(
     archive.signed_with_chain(&cms, &signer_der, &chain_ders)
 }
 
+/// Signs an on-disk `.agt` archive streamingly in constant RAM and writes the signed
+/// archive atomically to `output` (which may equal `input`).
+pub fn sign_archive_file(
+    input: &Path,
+    output: &Path,
+    cert_bytes: &[u8],
+    key_bytes: &Zeroizing<Vec<u8>>,
+    chain_bytes: Option<&[u8]>,
+) -> Result<VerifiedArchiveFile, PackageError> {
+    let (mut in_file, archive_size) = guard::open_regular_file(input)?;
+    let verified = Archive::verify_open_file_integrity(&mut in_file, archive_size)?;
+
+    let signer_der = parse_single_cert_der(cert_bytes)?;
+    let chain_ders = match chain_bytes {
+        Some(bytes) => parse_chain_certs_der(bytes)?,
+        None => Vec::new(),
+    };
+    let now = current_asn1_time()?;
+    let signer_cert =
+        validate_publisher_cert(&signer_der, &verified.manifest.source.namespace, now)?;
+    let key_pair = parse_ed25519_keypair(key_bytes)?;
+    if key_pair.public_key().as_ref() != signer_cert.public_key().subject_public_key.as_ref() {
+        return Err(invalid(
+            "private key does not match the signer certificate public key",
+        ));
+    }
+    let canonical = verified.canonical_manifest();
+    let cms = build_cms_signed_data(canonical, &signer_cert, &key_pair)?;
+    verify_cms_signature(&cms, canonical, &signer_cert)?;
+
+    let mut meta_entries: BTreeMap<String, &[u8]> = BTreeMap::new();
+    meta_entries.insert(DESCRIPTOR_PB.to_owned(), verified.raw_descriptor_pb());
+    meta_entries.insert(MANIFEST.to_owned(), canonical);
+    meta_entries.insert(SIGNATURE.to_owned(), &cms);
+    meta_entries.insert(SIGNER.to_owned(), &signer_der);
+    for (idx, der) in chain_ders.iter().enumerate() {
+        meta_entries.insert(format!("META-INF/chain/{:02}.der", idx + 1), der.as_slice());
+    }
+
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+
+    in_file.seek(SeekFrom::Start(0))?;
+    let mut reader = AgtReader::open(&mut in_file)?;
+    let written_len = {
+        let mut writer = AgtWriter::new(temp.as_file_mut())?;
+        for entry in &verified.manifest.entries {
+            writer.copy_verified_entry(&entry.path, &mut reader)?;
+        }
+        for (path, bytes) in meta_entries {
+            writer.write_bytes(&path, Mode::Read, bytes)?;
+        }
+        let (_, total_len) = writer.finish()?;
+        total_len
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    temp.as_file().sync_all()?;
+    let signed_verified = Archive::verify_open_file_integrity(temp.as_file_mut(), written_len)?;
+    verify_verified_file_signature(&signed_verified, None)?;
+    temp.persist(output).map_err(|err| err.error)?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(signed_verified)
+}
+
 /// Verifies an archive's detached CMS signature and, when `trust` is provided,
 /// validates the RFC 5280 certificate chain, CRL revocations, and publisher policy.
 pub fn verify_archive_signature(
@@ -204,17 +280,112 @@ pub fn verify_archive_signature_at(
     trust: Option<&TrustStore>,
     unix_seconds: i64,
 ) -> Result<TrustVerification, PackageError> {
-    let now = ASN1Time::from_timestamp(unix_seconds)
-        .map_err(|_| invalid("invalid verification timestamp"))?;
     let signature = archive
         .file(SIGNATURE)
         .ok_or_else(|| invalid("missing META-INF/signature.cms"))?;
     let signer_der = archive
         .file(SIGNER)
         .ok_or_else(|| invalid("missing META-INF/signer.der"))?;
-    let signer = validate_publisher_cert(signer_der, &archive.manifest.source.namespace, now)?;
     let canonical = archive.manifest.canonical()?;
-    verify_cms_signature(signature, &canonical, &signer)?;
+    let chain_raw = archive.chain_certificates();
+    verify_detached_signature_at(
+        &archive.manifest.source.namespace,
+        &canonical,
+        signature,
+        signer_der,
+        &chain_raw,
+        trust,
+        unix_seconds,
+    )
+}
+
+/// Verifies a streamingly validated [`VerifiedArchiveFile`]'s detached CMS signature and optional trust chain.
+pub fn verify_verified_file_signature(
+    verified: &VerifiedArchiveFile,
+    trust: Option<&TrustStore>,
+) -> Result<TrustVerification, PackageError> {
+    verify_verified_file_signature_at(verified, trust, current_unix_seconds()?)
+}
+
+/// Verifies a [`VerifiedArchiveFile`]'s signature and optional trust chain at a specific UNIX timestamp.
+pub fn verify_verified_file_signature_at(
+    verified: &VerifiedArchiveFile,
+    trust: Option<&TrustStore>,
+    unix_seconds: i64,
+) -> Result<TrustVerification, PackageError> {
+    let signature = verified
+        .signature_cms()
+        .ok_or_else(|| invalid("missing META-INF/signature.cms"))?;
+    let signer_der = verified
+        .signer_der()
+        .ok_or_else(|| invalid("missing META-INF/signer.der"))?;
+    let chain_raw = verified.chain_certificates();
+    verify_detached_signature_at(
+        &verified.manifest.source.namespace,
+        verified.canonical_manifest(),
+        signature,
+        signer_der,
+        &chain_raw,
+        trust,
+        unix_seconds,
+    )
+}
+
+/// Streamingly verifies an on-disk `.agt` archive's integrity and (when signed) its
+/// CMS signature and optional [`TrustStore`]. Unsigned archives fail if `trust` is `Some`.
+pub fn verify_archive_file(
+    path: &Path,
+    trust: Option<&TrustStore>,
+) -> Result<(VerifiedArchiveFile, Option<TrustVerification>), PackageError> {
+    let verified = Archive::verify_file_integrity(path)?;
+    let outcome = check_verified_file_trust(&verified, trust)?;
+    Ok((verified, outcome))
+}
+
+/// Streamingly verifies an on-disk `.agt` archive's integrity, CMS signature, and optional
+/// [`TrustStore`], then unpacks it into `output` using the same open file descriptor to avoid
+/// TOCTOU races and duplicate scans on large archives.
+pub fn verify_and_unpack_file(
+    path: &Path,
+    output: &Path,
+    trust: Option<&TrustStore>,
+) -> Result<(VerifiedArchiveFile, Option<TrustVerification>), PackageError> {
+    let (mut file, archive_size) = guard::open_regular_file(path)?;
+    let verified = Archive::verify_open_file_integrity(&mut file, archive_size)?;
+    let outcome = check_verified_file_trust(&verified, trust)?;
+    Archive::extract_verified_open_file(file, &verified, output)?;
+    Ok((verified, outcome))
+}
+
+fn check_verified_file_trust(
+    verified: &VerifiedArchiveFile,
+    trust: Option<&TrustStore>,
+) -> Result<Option<TrustVerification>, PackageError> {
+    if verified.signed {
+        let outcome = verify_verified_file_signature(verified, trust)?;
+        Ok(Some(outcome))
+    } else if trust.is_some() {
+        Err(invalid(
+            "package is unsigned; cannot verify against trust directory",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+fn verify_detached_signature_at(
+    namespace: &str,
+    canonical: &[u8],
+    signature: &[u8],
+    signer_der: &[u8],
+    chain_raw: &[&[u8]],
+    trust: Option<&TrustStore>,
+    unix_seconds: i64,
+) -> Result<TrustVerification, PackageError> {
+    let now = ASN1Time::from_timestamp(unix_seconds)
+        .map_err(|_| invalid("invalid verification timestamp"))?;
+    let signer = validate_publisher_cert(signer_der, namespace, now)?;
+    verify_cms_signature(signature, canonical, &signer)?;
 
     let Some(trust) = trust else {
         return Ok(TrustVerification {
@@ -247,9 +418,8 @@ pub fn verify_archive_signature_at(
         }
     }
 
-    let chain_raw = archive.chain_certificates();
     let mut intermediates = Vec::with_capacity(chain_raw.len());
-    for der in &chain_raw {
+    for der in chain_raw {
         intermediates.push(parse_certificate(der)?);
     }
 
@@ -269,7 +439,7 @@ pub fn verify_archive_signature_at(
     let certified_namespace = trust
         .policy
         .as_ref()
-        .is_some_and(|p| p.certified.contains(&archive.manifest.source.namespace));
+        .is_some_and(|p| p.certified.contains(namespace));
 
     Ok(TrustVerification {
         trust_verified: true,

@@ -19,12 +19,35 @@ pub mod zip;
 
 use sha2::{Digest, Sha256};
 
+pub use zip::LARGE_ARCHIVE_WARN_BYTES;
+
 /// Canonical two-part tool and package baseline version (`1.0`).
 pub const AGT_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION_MAJOR"),
     ".",
     env!("CARGO_PKG_VERSION_MINOR")
 );
+
+/// Returns true when an `.agt` archive exceeds [`LARGE_ARCHIVE_WARN_BYTES`] (`0.5 GiB` / `512 MiB`).
+pub fn is_large_archive(size_bytes: u64) -> bool {
+    size_bytes > LARGE_ARCHIVE_WARN_BYTES
+}
+
+/// Formats a byte count into a concise human-readable string alongside exact bytes.
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB ({bytes} bytes)", bytes as f64 / GIB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB ({bytes} bytes)", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.2} KiB ({bytes} bytes)", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 /// Errors returned by `.agt` packaging, validation, cryptographic, and archive operations.
 #[derive(Debug, thiserror::Error)]

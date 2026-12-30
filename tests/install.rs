@@ -5,6 +5,7 @@ use std::{
 };
 
 use agt::{
+    LARGE_ARCHIVE_WARN_BYTES,
     archive::{Archive, assemble_unsigned, manifest_for},
     crypto::sign_archive,
     digest, guard,
@@ -1250,5 +1251,88 @@ fn dnf_style_multi_repo_priority_override_disable_fallback_and_cli_management() 
         !run_agt(&["repo", "add", "insecure", "http://aegyce.com/catalog.json"])
             .status
             .success()
+    );
+}
+
+#[test]
+fn catalog_large_package_validation_and_search_badge() {
+    let fx = build_fixture();
+    let base: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fx.catalog_path).unwrap()).unwrap();
+
+    // 1. Catalog declaring size_bytes > 0.5 GiB without large_package_reason is rejected.
+    let mut missing_reason = base.clone();
+    missing_reason["agents"][0]["size_bytes"] = serde_json::json!(LARGE_ARCHIVE_WARN_BYTES + 1);
+    let bad_cat = fx.root.join("catalog-missing-reason.json");
+    fs::write(
+        &bad_cat,
+        serde_json::to_vec_pretty(&missing_reason).unwrap(),
+    )
+    .unwrap();
+    let out = agt_cmd_isolated(&fx.root)
+        .args(["search", "--catalog", bad_cat.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("large_package_reason"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Catalog declaring size_bytes > 0.5 GiB WITH large_package_reason succeeds and displays [⚠ >0.5 GiB].
+    let reason = "Includes offline reference corpus exceeding 0.5 GiB.";
+    let mut valid_large = base.clone();
+    valid_large["agents"][0]["size_bytes"] = serde_json::json!(LARGE_ARCHIVE_WARN_BYTES + 4096);
+    valid_large["agents"][0]["large_package_reason"] = serde_json::json!(reason);
+    let large_cat = fx.root.join("catalog-large.json");
+    fs::write(&large_cat, serde_json::to_vec_pretty(&valid_large).unwrap()).unwrap();
+
+    let out = agt_cmd_isolated(&fx.root)
+        .args(["search", "--catalog", large_cat.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let table = String::from_utf8(out.stdout).unwrap();
+    assert!(table.contains("[⚠ >0.5 GiB]"), "table:\n{table}");
+
+    let out_json = agt_cmd_isolated(&fx.root)
+        .args(["search", "--catalog", large_cat.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out_json.status.success());
+    let json_val: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(
+        json_val["agents"][0]["size_bytes"],
+        LARGE_ARCHIVE_WARN_BYTES + 4096
+    );
+    assert_eq!(json_val["agents"][0]["large_package_reason"], reason);
+
+    // 3. Installing when catalog size_bytes disagrees with actual archive size fails closed.
+    let local_dir = fx.root.join("managed-size-mismatch");
+    let out = agt_cmd_isolated(&fx.root)
+        .args([
+            "install",
+            "demo-general",
+            "--catalog",
+            large_cat.to_str().unwrap(),
+            "--trust-dir",
+            fx.trust_dir.to_str().unwrap(),
+            "--target",
+            "local",
+            "--dir",
+            local_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("size_bytes mismatch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

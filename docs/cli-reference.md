@@ -100,7 +100,7 @@ agt install <SPEC> \
 | `--dry-run` | No | `false` | Resolve, download, and verify integrity and trust without modifying disk or invoking `aegyce`. |
 | `--json` | No | `false` | Emit structured JSON output (in local mode or `--dry-run`). |
 
-Remote/repository installs ALWAYS enforce credential-free HTTPS, bounded transfer sizes (`<= 2 MiB` catalog/trust, `<= 35 MiB` archive), exact SHA-256 verification against `catalog.json`, and full offline RFC 5280 certificate chain, CRL, `revoked_keys`, and `certified` namespace verification. Network fetches never replace the compiled-in root CA certificate, and unsigned remote packages are strictly forbidden.
+Remote/repository installs ALWAYS enforce credential-free HTTPS, bounded metadata transfer sizes (`<= 2 MiB` for catalog/trust files), streaming archive downloads with no artificial hard `.agt` size cap, exact SHA-256 verification against `catalog.json`, and full offline RFC 5280 certificate chain, CRL, `revoked_keys`, and `certified` namespace verification. Network fetches never replace the compiled-in root CA certificate, and unsigned remote packages are strictly forbidden. When an archive exceeds `0.5 GiB` (`512 MiB` / `536,870,912` bytes), `agt install`, `agt verify`, and `agt inspect` display a `Large package risk (>0.5 GiB)` warning along with the exact size and any declared `large_package_reason`.
 
 ---
 
@@ -244,6 +244,8 @@ agt verify <FILE.agt>... [--trust-dir <DIR>] [--json]
   "agent_version": "1.0",
   "source_namespace": "aegyce",
   "source_name": "aesy",
+  "archive_size": 48120,
+  "large_package_risk": false,
   "descriptor_sha256": "64-hex-sha256",
   "tree_sha256": "64-hex-sha256",
   "signed": true,
@@ -290,6 +292,9 @@ agt inspect <FILE.agt>... [--json]
     "schema_version": 1,
     "fields": 4
   },
+  "archive_size": 48120,
+  "uncompressed_size": 124900,
+  "large_package_risk": false,
   "descriptor_sha256": "64-hex-sha256",
   "tree_sha256": "64-hex-sha256",
   "entry_count": 28,

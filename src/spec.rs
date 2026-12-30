@@ -358,6 +358,8 @@ pub struct AgentDescriptor {
     pub source: Option<Source>,
     pub display_name: String,
     pub summary: String,
+    #[serde(default)]
+    pub large_package_reason: Option<String>,
     pub icon: String,
     pub kind: AgentKind,
     #[serde(default)]

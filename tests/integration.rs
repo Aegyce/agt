@@ -6,8 +6,15 @@ use std::{
 };
 
 use agt::{
-    archive::{Archive, assemble_unsigned, manifest_for},
-    crypto::{TrustStore, sign_archive, verify_archive_signature, verify_archive_signature_at},
+    LARGE_ARCHIVE_WARN_BYTES,
+    archive::{
+        Archive, CACHE_BYTES, archive_cache_contains, archive_cache_used_bytes, assemble_unsigned,
+        manifest_for,
+    },
+    crypto::{
+        TrustStore, sign_archive, verify_archive_file, verify_archive_signature,
+        verify_archive_signature_at,
+    },
     digest, guard,
     init::{InitOptions, scaffold_package},
     spec::{ARCHITECTURE, AgentKind, DESCRIPTOR_PB, MANIFEST, Mode, Source, parse_version},
@@ -688,4 +695,360 @@ fn strict_two_part_version_and_security_guards() {
     let parsed = Archive::parse(&valid_bytes).unwrap();
     assert_eq!(parsed.descriptor_pb().agent_id, "zip-test");
     assert_eq!(parsed.descriptor_pb().agent_version, "1.0");
+}
+
+fn write_pseudo_random_png(path: &Path, total_bytes: usize) {
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut remaining = total_bytes - 8;
+    // Fast deterministic xorshift64* stream so Deflate/Store payload is incompressible and realistic.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut block = vec![0u8; 64 * 1024];
+    let (chunks, _) = block.as_chunks_mut::<8>();
+    for chunk in chunks {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        *chunk = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+    }
+    while remaining > 0 {
+        let n = remaining.min(block.len());
+        file.write_all(&block[..n]).unwrap();
+        remaining -= n;
+    }
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn unbounded_archive_over_32mib_bypasses_bounded_cache_and_round_trips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("big-src");
+    let pkg_unsigned = tmp.path().join("big-1.0.agt");
+    let pkg_signed = tmp.path().join("big-1.0-signed.agt");
+    let unpacked_dir = tmp.path().join("big-unpacked");
+
+    scaffold_package(
+        &src_dir,
+        &InitOptions {
+            name: "big-agent".into(),
+            namespace: "acme".into(),
+            display_name: Some("Big Agent".into()),
+            kind: AgentKind::Domain,
+            python_minor: "3.12".into(),
+        },
+    )
+    .unwrap();
+
+    // 36 MiB incompressible PNG payload: exceeds old 32 MiB MAX_ARCHIVE, old 35 MiB download cap,
+    // and combined in-memory footprint (36 MiB raw + 36 MiB extracted = 72 MiB) exceeds 64 MiB CACHE_BYTES.
+    let payload_len = 36 * 1024 * 1024;
+    let png_path = src_dir.join("assets/banner.png");
+    write_pseudo_random_png(&png_path, payload_len);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&png_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // 1. Streaming pack (>35 MiB) succeeds
+    let pack_out = Command::new(agt_bin())
+        .args([
+            "pack",
+            src_dir.to_str().unwrap(),
+            "--output",
+            pkg_unsigned.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let archive_len = fs::metadata(&pkg_unsigned).unwrap().len();
+    assert!(archive_len > 35 * 1024 * 1024);
+
+    // 2. Streaming sign (>35 MiB) succeeds
+    let pki = build_test_pki("acme");
+    let cert_path = tmp.path().join("leaf.pem");
+    let key_path = tmp.path().join("leaf.key");
+    let trust_dir = tmp.path().join("trust");
+    fs::write(&cert_path, &pki.leaf_direct_pem).unwrap();
+    fs::write(&key_path, &pki.leaf_direct_key_pem).unwrap();
+    fs::create_dir(&trust_dir).unwrap();
+    fs::write(trust_dir.join("publishers.pem"), &pki.ca_pem).unwrap();
+    fs::write(trust_dir.join("revocations.pem"), &pki.ca_crl_pem).unwrap();
+    fs::write(
+        trust_dir.join("policy.json"),
+        serde_json::json!({"certified": ["acme"], "revoked_keys": []}).to_string(),
+    )
+    .unwrap();
+
+    let sign_out = Command::new(agt_bin())
+        .args([
+            "sign",
+            pkg_unsigned.to_str().unwrap(),
+            "--cert",
+            cert_path.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--output",
+            pkg_signed.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign_out.status.success(),
+        "sign failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
+
+    // 3. Streaming verify & inspect succeed and report accurate size with large_package_risk=false
+    let store = TrustStore::from_dir(&trust_dir).unwrap();
+    let (verified, trust_res) = verify_archive_file(&pkg_signed, Some(&store)).unwrap();
+    assert!(verified.archive_size > 35 * 1024 * 1024);
+    assert!(!verified.is_large_package());
+    assert!(trust_res.unwrap().certified_namespace);
+
+    let inspect_out = Command::new(agt_bin())
+        .args(["inspect", "--json", pkg_signed.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    assert_eq!(inspect_json["archive_size"], verified.archive_size);
+    assert_eq!(inspect_json["large_package_risk"], false);
+
+    // 4. Streaming unpack succeeds and preserves exact payload bytes
+    let unpack_out = Command::new(agt_bin())
+        .args([
+            "unpack",
+            pkg_signed.to_str().unwrap(),
+            "--output",
+            unpacked_dir.to_str().unwrap(),
+            "--verify-trust-dir",
+            trust_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unpack_out.status.success(),
+        "unpack failed: {}",
+        String::from_utf8_lossy(&unpack_out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(unpacked_dir.join("assets/banner.png"))
+            .unwrap()
+            .len(),
+        payload_len as u64
+    );
+
+    // 5. In-memory Archive::parse_file succeeds on >35 MiB AND bypasses the 64 MiB CACHE_BYTES cache
+    let parsed = Archive::parse_file(&pkg_signed).unwrap();
+    assert_eq!(parsed.archive_size(), verified.archive_size);
+    assert!(!archive_cache_contains(parsed.sha256()));
+    assert!(archive_cache_used_bytes() <= CACHE_BYTES);
+}
+
+#[test]
+fn large_package_over_half_gib_displays_risk_warning_and_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("huge-src");
+    let pkg_path = tmp.path().join("huge-agent-1.0.agt");
+    let local_dir = tmp.path().join("local-managed");
+    let reason = "Bundles a 513 MiB offline reference image corpus for air-gapped inspection.";
+
+    scaffold_package(
+        &src_dir,
+        &InitOptions {
+            name: "huge-agent".into(),
+            namespace: "acme".into(),
+            display_name: Some("Huge Agent".into()),
+            kind: AgentKind::Domain,
+            python_minor: "3.12".into(),
+        },
+    )
+    .unwrap();
+
+    // Inject large_package_reason into agent.toml
+    let toml_path = src_dir.join("agent.toml");
+    let original_toml = fs::read_to_string(&toml_path).unwrap();
+    let updated_toml = original_toml.replace(
+        "icon = \"assets/icon.svg\"",
+        &format!("large_package_reason = \"{reason}\"\nicon = \"assets/icon.svg\""),
+    );
+    fs::write(&toml_path, updated_toml).unwrap();
+
+    // 513 MiB PNG (ZIP Store method 0) -> strictly above 0.5 GiB (512 MiB) LARGE_ARCHIVE_WARN_BYTES.
+    let payload_len = (LARGE_ARCHIVE_WARN_BYTES as usize) + 1024 * 1024;
+    let png_path = src_dir.join("assets/corpus.png");
+    write_pseudo_random_png(&png_path, payload_len);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&png_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // 1. agt pack succeeds and emits large-package risk disclosure
+    let pack_out = Command::new(agt_bin())
+        .args([
+            "pack",
+            src_dir.to_str().unwrap(),
+            "--output",
+            pkg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "pack >0.5 GiB failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pack_stdout = String::from_utf8(pack_out.stdout).unwrap();
+    assert!(pack_stdout.contains("Large package risk (>0.5 GiB)"));
+    assert!(pack_stdout.contains(reason));
+
+    let archive_size = fs::metadata(&pkg_path).unwrap().len();
+    assert!(archive_size > LARGE_ARCHIVE_WARN_BYTES);
+
+    // 2. agt inspect (text + json) displays risk badge, exact size, and reason
+    let inspect_text = Command::new(agt_bin())
+        .args(["inspect", pkg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(inspect_text.status.success());
+    let inspect_stdout = String::from_utf8(inspect_text.stdout).unwrap();
+    assert!(inspect_stdout.contains("Large package risk (>0.5 GiB)"));
+    assert!(inspect_stdout.contains(&archive_size.to_string()));
+    assert!(inspect_stdout.contains(reason));
+
+    let inspect_json_out = Command::new(agt_bin())
+        .args(["inspect", "--json", pkg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(inspect_json_out.status.success());
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect_json_out.stdout).unwrap();
+    assert_eq!(inspect_json["large_package_risk"], true);
+    assert_eq!(inspect_json["archive_size"], archive_size);
+    assert_eq!(inspect_json["large_package_reason"], reason);
+
+    // 3. agt verify (text + json) succeeds and reports risk
+    let verify_out = Command::new(agt_bin())
+        .args(["verify", pkg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "verify >0.5 GiB failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8(verify_out.stdout).unwrap();
+    assert!(verify_stdout.contains("Large package risk (>0.5 GiB)"));
+    assert!(verify_stdout.contains(reason));
+
+    // 4. agt install (local dry-run human output + json) displays risk badge & reason
+    let install_text = Command::new(agt_bin())
+        .env_remove("AEGYCE_CLI_BIN")
+        .args([
+            "install",
+            pkg_path.to_str().unwrap(),
+            "--allow-unsigned",
+            "--target",
+            "local",
+            "--dir",
+            local_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        install_text.status.success(),
+        "install >0.5 GiB failed: {}",
+        String::from_utf8_lossy(&install_text.stderr)
+    );
+    let install_stdout = String::from_utf8(install_text.stdout).unwrap();
+    assert!(install_stdout.contains("Large package risk (>0.5 GiB)"));
+    assert!(install_stdout.contains(&archive_size.to_string()));
+    assert!(install_stdout.contains(reason));
+
+    let install_json_out = Command::new(agt_bin())
+        .env_remove("AEGYCE_CLI_BIN")
+        .args([
+            "install",
+            pkg_path.to_str().unwrap(),
+            "--allow-unsigned",
+            "--target",
+            "local",
+            "--dir",
+            local_dir.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(install_json_out.status.success());
+    let install_json: serde_json::Value = serde_json::from_slice(&install_json_out.stdout).unwrap();
+    assert_eq!(install_json["large_package_risk"], true);
+    assert_eq!(install_json["archive_size"], archive_size);
+    assert_eq!(install_json["large_package_reason"], reason);
+}
+
+#[test]
+fn zip_bomb_ratio_guard_and_streaming_secret_utf8_boundary_checks() {
+    // 1. Giant-expansion ZIP bomb (>1 MiB uncompressed, >100:1 ratio) is rejected by writer.
+    let bomb = vec![b'A'; 2 * 1024 * 1024];
+    assert!(zip::write([("knowledge/bomb.txt", Mode::Read, bomb.as_slice())]).is_err());
+
+    // 2. Small repetitive entry (<= 1 MiB) is allowed without false-positive ratio rejection.
+    let small_sparse = vec![b' '; 256 * 1024];
+    let ok_zip =
+        zip::write([("knowledge/sparse.txt", Mode::Read, small_sparse.as_slice())]).unwrap();
+    let mut reader = AgtReader::open(Cursor::new(&ok_zip)).unwrap();
+    assert_eq!(
+        reader
+            .read_entry("knowledge/sparse.txt")
+            .unwrap()
+            .unwrap()
+            .len(),
+        small_sparse.len()
+    );
+
+    // 3. Streaming integrity check detects PRIVATE KEY----- split across a 64 KiB chunk boundary,
+    //    and validates multi-byte UTF-8 characters split across a 64 KiB chunk boundary.
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("utf8-src");
+    scaffold_package(
+        &src_dir,
+        &InitOptions {
+            name: "boundary-agent".into(),
+            namespace: "acme".into(),
+            display_name: None,
+            kind: AgentKind::Domain,
+            python_minor: "3.12".into(),
+        },
+    )
+    .unwrap();
+
+    // Place a 3-byte UTF-8 char ("中") straddling byte 65535..65538 (64 KiB chunk boundary)
+    let mut valid_utf8_doc = vec![b'a'; 65535];
+    valid_utf8_doc.extend_from_slice("中文边界测试\n".as_bytes());
+    let doc_path = src_dir.join("knowledge/overview.md");
+    fs::write(&doc_path, &valid_utf8_doc).unwrap();
+    let ok_pkg = tmp.path().join("ok.agt");
+    let verified = Archive::pack_to_file(&src_dir, &ok_pkg, None).unwrap();
+    assert_eq!(verified.descriptor.agent_id, "boundary-agent");
+
+    // Place PRIVATE KEY----- straddling the 64 KiB boundary -> must be rejected!
+    let mut secret_doc = vec![b'a'; 65530];
+    secret_doc.extend_from_slice(b"-----BEGIN PRIVATE KEY-----\nabc\n");
+    fs::write(&doc_path, &secret_doc).unwrap();
+    let bad_pkg = tmp.path().join("bad-secret.agt");
+    assert!(Archive::pack_to_file(&src_dir, &bad_pkg, None).is_err());
+
+    // Place invalid UTF-8 byte straddling the 64 KiB boundary -> must be rejected!
+    let mut bad_utf8 = vec![b'a'; 65535];
+    bad_utf8.extend_from_slice(&[0xe4, 0x41, 0x42]);
+    fs::write(&doc_path, &bad_utf8).unwrap();
+    let bad_utf8_pkg = tmp.path().join("bad-utf8.agt");
+    assert!(Archive::pack_to_file(&src_dir, &bad_utf8_pkg, None).is_err());
 }

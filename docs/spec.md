@@ -6,19 +6,19 @@ This document defines the public **`.agt`** agent package format (`format_versio
 
 ## 1. Archive Format & Determinism
 
-An `.agt` file is a strict, deterministic subset of ZIP 2.0:
+An `.agt` file is a strict, deterministic subset of ZIP 2.0 (automatically upgrading to canonical ZIP64 when any entry or archive offset reaches `4 GiB`):
 
 - **Entry ordering**: All payload paths sorted in lexicographical UTF-8 byte order, followed by `META-INF/*` paths sorted in lexicographical UTF-8 byte order.
-- **Normalized headers**: UNIX creator version `(3 << 8) | 20`, UTF-8 filename flag (`1 << 11`), zeroed DOS timestamp (`0x0000`) and fixed DOS date (`0x0021` / `1980-01-01`), zero extra fields, and no archive comments.
+- **Normalized headers**: UNIX creator version `(3 << 8) | 20` (or `(3 << 8) | 45` for ZIP64 entries), UTF-8 filename flag (`1 << 11`), zeroed DOS timestamp (`0x0000`) and fixed DOS date (`0x0021` / `1980-01-01`), zero extra fields (except canonical `0x0001` ZIP64 extra fields when required), and no archive comments.
 - **Permissions**: Regular files only, restricted to POSIX mode `0644` (read-only) or `0755` (executable scripts). Symlinks, hard links, device nodes, and directory entries are rejected.
 - **Compression**:
   - `META-INF/descriptor.pb`, `*.png`, and `*.webp` MUST use ZIP Store (method `0`).
   - All other entries use Deflate (method `8`, compression level `6`).
-- **Bounds**:
-  - Maximum archive size: `32 MiB` (`33,554,432` bytes).
-  - Maximum total uncompressed size: `128 MiB` (`134,217,728` bytes).
+- **Bounds & Large-Package Risk Disclosure**:
+  - **No hard archive or uncompressed content size cap**: `.agt` archives are not artificially capped at `32 MiB` / `128 MiB`; streaming inspection, verification, packing, signing, and unpacking operate in bounded memory, and the in-memory parsed archive cache remains capped at `64 MiB` (larger archives bypass the cache cleanly).
+  - **Large-package risk threshold (`> 0.5 GiB` / `512 MiB` / `536,870,912` bytes)**: Archives exceeding `512 MiB` trigger a prominent risk warning in `agt inspect`, `agt verify`, `agt install`, and marketplace listings, and should declare `large_package_reason` in `agent.toml` (mandatory in Aegyce Marketplace `catalog.json` when `size_bytes > 536,870,912`).
   - Maximum entries: `2,048`.
-  - Maximum per-entry expansion ratio: `100:1`.
+  - Maximum per-entry expansion ratio: `100:1` for entries exceeding `1 MiB` uncompressed (blocks ZIP bombs while permitting legitimate large incompressible payloads).
   - Maximum path length: `255` bytes; allowed characters `[A-Za-z0-9._-/]` with no leading dots, empty segments, or forbidden path components.
 
 ## 2. Package Directory Layout
@@ -56,6 +56,7 @@ agent_id = "my-agent"
 version = "1.0"
 display_name = "My Agent"
 summary = "Concise one-line description of what this agent does."
+# large_package_reason = "Optional explanation required for >0.5 GiB releases."
 icon = "assets/icon.svg"
 kind = "domain" # "general" | "collaboration" | "domain"
 knowledge = "knowledge/index.toml"

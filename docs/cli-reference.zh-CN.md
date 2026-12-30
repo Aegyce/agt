@@ -100,7 +100,7 @@ agt install <SPEC> \
 | `--dry-run` | 否 | `false` | 执行解析、下载、SHA-256核验与信任链校验，但不写入磁盘也不调用 `aegyce`。 |
 | `--json` | 否 | `false` | 输出结构化JSON（适用于本地模式或 `--dry-run`）。 |
 
-远程软件源安装始终强制仅允许无凭据HTTPS、严格限制下载大小（目录与信任文件 `<= 2 MiB`，归档 `<= 35 MiB`）、核对精确SHA-256，并离线验证完整RFC 5280证书链、CRL吊销列表、`revoked_keys` 与 `certified` 命名空间策略；网络拉取永远不会替换编译内置根证书，且严格禁止任何远程未签名包。
+远程软件源安装始终强制仅允许无凭据HTTPS、严格限制元数据下载大小（目录与信任文件`<= 2 MiB`），归档采用流式下载且不设人为硬体积上限，同时核对精确SHA-256，并离线验证完整RFC 5280证书链、CRL吊销列表、`revoked_keys`与`certified`命名空间策略；网络拉取永远不会替换编译内置根证书，且严格禁止任何远程未签名包。当归档体积大于`0.5 GiB`（`512 MiB` / `536,870,912`字节）时，`agt install`、`agt verify`与`agt inspect`会显式提示超大型包风险、精确体积及声明的`large_package_reason`说明。
 
 ---
 
@@ -244,6 +244,8 @@ agt verify <FILE.agt>... [--trust-dir <DIR>] [--json]
   "agent_version": "1.0",
   "source_namespace": "aegyce",
   "source_name": "aesy",
+  "archive_size": 48120,
+  "large_package_risk": false,
   "descriptor_sha256": "64-hex-sha256",
   "tree_sha256": "64-hex-sha256",
   "signed": true,
@@ -290,6 +292,9 @@ agt inspect <FILE.agt>... [--json]
     "schema_version": 1,
     "fields": 4
   },
+  "archive_size": 48120,
+  "uncompressed_size": 124900,
+  "large_package_risk": false,
   "descriptor_sha256": "64-hex-sha256",
   "tree_sha256": "64-hex-sha256",
   "entry_count": 28,
