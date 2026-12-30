@@ -2,6 +2,7 @@
 //! streaming verification, and safe unpacking.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{Cursor, Read, Seek, SeekFrom, Write},
@@ -182,7 +183,7 @@ impl VerifiedArchiveFile {
 #[derive(Clone, Debug)]
 pub struct Archive {
     pub manifest: AgentManifest,
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     hash: [u8; 32],
     descriptor: Arc<AgentDescriptorPb>,
     canonical_digest: Arc<str>,
@@ -270,7 +271,7 @@ impl Archive {
     /// Parses and fully validates an `.agt` archive, including payload digests,
     /// content guards, and byte-for-byte `META-INF/descriptor.pb` equivalence.
     pub fn parse(bytes: &[u8]) -> Result<Self, PackageError> {
-        Self::parse_hashed(bytes, archive_digest(bytes))
+        Self::parse_hashed(Cow::Borrowed(bytes), archive_digest(bytes))
     }
 
     /// Reads an arbitrary-size regular `.agt` file from disk and parses it into memory.
@@ -279,24 +280,29 @@ impl Archive {
     /// [`Archive::verify_file_integrity`], [`Archive::inspect_file`], or [`Archive::unpack_file_to`].
     pub fn parse_file(path: &Path) -> Result<Self, PackageError> {
         let bytes = guard::read_regular_file(path)?;
-        Self::parse(&bytes)
+        let digest = archive_digest(&bytes);
+        Self::parse_hashed(Cow::Owned(bytes), digest)
     }
 
     /// Parses an `.agt` archive only when its SHA-256 digest matches `expected`.
-    pub fn parse_expected(bytes: &[u8], expected: &[u8]) -> Result<Option<Self>, PackageError> {
-        let hash = archive_digest(bytes);
+    pub fn parse_expected<'a>(
+        bytes: impl Into<Cow<'a, [u8]>>,
+        expected: &[u8],
+    ) -> Result<Option<Self>, PackageError> {
+        let bytes = bytes.into();
+        let hash = archive_digest(&bytes);
         if hash.as_slice() != expected {
             return Ok(None);
         }
         Self::parse_hashed(bytes, hash).map(Some)
     }
 
-    fn parse_hashed(bytes: &[u8], hash: ArchiveDigest) -> Result<Self, PackageError> {
+    fn parse_hashed(bytes: Cow<'_, [u8]>, hash: ArchiveDigest) -> Result<Self, PackageError> {
         if let Some(archive) = ARCHIVES.get(hash) {
             return Ok(archive);
         }
         let archive = Self::parse_uncached(bytes, hash)?;
-        let size = bytes.len().saturating_add(
+        let size = archive.bytes.len().saturating_add(
             archive
                 .files
                 .values()
@@ -307,8 +313,8 @@ impl Archive {
         Ok(archive)
     }
 
-    fn parse_uncached(bytes: &[u8], hash: ArchiveDigest) -> Result<Self, PackageError> {
-        let mut reader = AgtReader::open(Cursor::new(bytes))?;
+    fn parse_uncached(bytes: Cow<'_, [u8]>, hash: ArchiveDigest) -> Result<Self, PackageError> {
+        let mut reader = AgtReader::open(Cursor::new(bytes.as_ref()))?;
         let (manifest, raw, descriptor, _) = Self::read_metadata(&mut reader)?;
         if reader
             .entries()
@@ -362,7 +368,7 @@ impl Archive {
         let canonical_digest = digest(&files[MANIFEST]).into();
         Ok(Self {
             manifest,
-            bytes: bytes.into(),
+            bytes: Arc::new(bytes.into_owned()),
             hash,
             descriptor: Arc::new(descriptor),
             canonical_digest,
@@ -418,7 +424,9 @@ impl Archive {
         Self::verify_open_file_integrity(&mut file, archive_size)
     }
 
-    pub(crate) fn verify_open_file_integrity(
+    /// Verifies a previously opened regular file using the same descriptor that
+    /// the caller will read from. The file length must match `archive_size`.
+    pub fn verify_open_file_integrity(
         file: &mut File,
         archive_size: u64,
     ) -> Result<VerifiedArchiveFile, PackageError> {

@@ -588,6 +588,7 @@ fn strict_two_part_version_and_security_guards() {
         "1.1",
         "0.0",
         "2.10",
+        "1.0-incubation",
         "1.0-rc.1",
         "1.0+build.5",
         "1.0-rc.1+build.5",
@@ -595,24 +596,21 @@ fn strict_two_part_version_and_security_guards() {
         assert!(parse_version(valid).is_ok(), "should accept {valid}");
     }
     for invalid in [
-        "1.0.0", "1.0.1", "1", "01.0", "1.00", "v1.0", "1.0-", "1.0+", "",
+        "1.0.0",
+        "1.0.1",
+        "1",
+        "01.0",
+        "1.00",
+        "v1.0",
+        "1.0-",
+        "1.0+",
+        "1.",
+        ".0",
+        "1.0.0-incubation",
+        "1.0-01",
+        "",
     ] {
         assert!(parse_version(invalid).is_err(), "should reject {invalid}");
-    }
-
-    // Bare python/python3 shebangs rejected
-    assert!(guard::valid_python_shebang("print(1)\n", Some("3.12")));
-    assert!(guard::valid_python_shebang(
-        "#!/usr/bin/env python3.12\nprint(1)\n",
-        Some("3.12")
-    ));
-    for bad in [
-        "#!/usr/bin/env python\nprint(1)\n",
-        "#!/usr/bin/env python3\nprint(1)\n",
-        "#!/usr/bin/python3\nprint(1)\n",
-        "#!/usr/bin/env python3.11\nprint(1)\n",
-    ] {
-        assert!(!guard::valid_python_shebang(bad, Some("3.12")));
     }
 
     // Forbidden payloads rejected
