@@ -23,12 +23,23 @@
 
 ### 预编译二进制包
 
-从 [GitHub Releases](https://github.com/Aegyce/agt/releases) 下载 Linux（`x86_64`）或 macOS（`aarch64`）预编译压缩包，校验 `SHA256SUMS` 后将 `agt` 放入 `PATH`：
+从[GitHub Releases](https://github.com/Aegyce/agt/releases/latest)下载对应平台的压缩包和同名`.sha256`文件。按平台校验并解压后，将`agt`放入`PATH`中的目录。
+
+**Linux (`x86_64`)**
 
 ```bash
-sha256sum -c SHA256SUMS
+sha256sum -c agt-linux-x86_64-1.0.tar.gz.sha256
 tar -xzf agt-linux-x86_64-1.0.tar.gz
 ./agt-linux-x86_64-1.0/agt --version
+# agt 1.0
+```
+
+**macOS (`aarch64`)**
+
+```bash
+shasum -a 256 -c agt-macos-aarch64-1.0.tar.gz.sha256
+tar -xzf agt-macos-aarch64-1.0.tar.gz
+./agt-macos-aarch64-1.0/agt --version
 # agt 1.0
 ```
 

@@ -50,6 +50,8 @@
 
 ## 4. `agent.toml` 结构示例
 
+开发者向智能体市场提交的包必须使用`kind = "domain"`。仅内置的Aesy使用`general`，Aeco使用`collaboration`。
+
 ```toml
 schema_version = "aegyce-agent/1"
 agent_id = "my-agent"
@@ -58,7 +60,7 @@ display_name = "My Agent"
 summary = "简明描述该Agent的核心职责。"
 # large_package_reason = "可选；归档超过0.5 GiB时的体积原因说明。"
 icon = "assets/icon.svg"
-kind = "domain" # "general" | "collaboration" | "domain"
+kind = "domain"
 knowledge = "knowledge/index.toml"
 memory = "memory/schema.toml"
 skills = ["starter"]

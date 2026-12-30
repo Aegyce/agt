@@ -23,12 +23,23 @@ Built in pure Rust with `#![forbid(unsafe_code)]` and pure-Rust HTTPS (`rustls` 
 
 ### Prebuilt Binaries
 
-Download prebuilt Linux (`x86_64`) or macOS (`aarch64`) archives from [GitHub Releases](https://github.com/Aegyce/agt/releases), verify `SHA256SUMS`, and place `agt` on your `PATH`:
+Download the archive for your platform and its matching `.sha256` file from [GitHub Releases](https://github.com/Aegyce/agt/releases/latest). Run the commands for your platform, then place the extracted `agt` on your `PATH`.
+
+**Linux (`x86_64`)**
 
 ```bash
-sha256sum -c SHA256SUMS
+sha256sum -c agt-linux-x86_64-1.0.tar.gz.sha256
 tar -xzf agt-linux-x86_64-1.0.tar.gz
 ./agt-linux-x86_64-1.0/agt --version
+# agt 1.0
+```
+
+**macOS (`aarch64`)**
+
+```bash
+shasum -a 256 -c agt-macos-aarch64-1.0.tar.gz.sha256
+tar -xzf agt-macos-aarch64-1.0.tar.gz
+./agt-macos-aarch64-1.0/agt --version
 # agt 1.0
 ```
 

@@ -7,13 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v1.0)'
+        description: 'Existing release tag, e.g. v1.0 or v1.0-<12-hex-commit>'
         required: true
-        default: 'v1.0'
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-agt-${{ github.ref }}
@@ -22,6 +21,8 @@ concurrency:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,21 +39,25 @@ jobs:
       - name: Check out release tag
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
-      - name: Validate two-part release tag
+      - name: Verify release tag and source revision
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a two-part release tag such as v1.0, got: $TAG" >&2
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+)(-[0-9a-f]{12})?$ ]]; then
+            echo "Expected vX.Y or vX.Y-<12-hex-commit>" >&2
             exit 1
           fi
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          VERSION="${BASH_REMATCH[1]}"
+          COMMIT="$(git rev-parse HEAD)"
+          if [[ "$TAG" != "v$VERSION" && "$TAG" != "v$VERSION-${COMMIT:0:12}" ]]; then
+            echo "Release tag does not match the checked-out commit" >&2
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
@@ -107,15 +112,12 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out release tag
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
@@ -125,34 +127,30 @@ jobs:
       - name: Verify checksums and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
           GH_REPO: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          VERSION="${TAG#v}"
           cd release-assets
-          for sha in *.tar.gz.sha256; do
-            sha256sum -c "$sha"
-          done
-          cat *.tar.gz.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+          cat "agt-linux-x86_64-${VERSION}.tar.gz.sha256" \
+              "agt-macos-aarch64-${VERSION}.tar.gz.sha256" > SHA256SUMS
           sha256sum -c SHA256SUMS
           ASSETS=(*.tar.gz *.tar.gz.sha256 SHA256SUMS)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          else
-            NOTES_FILE="$(mktemp)"
-            {
-              printf 'Standalone `agt` %s CLI release for searching, installing, creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.\n\n' "$VERSION"
-              printf '### Included Prebuilt Archives\n\n'
-              printf -- '- `agt-linux-x86_64-%s.tar.gz` (Linux `x86_64`)\n' "$VERSION"
-              printf -- '- `agt-macos-aarch64-%s.tar.gz` (macOS `aarch64`)\n\n' "$VERSION"
-              printf '### Verification\n\n'
-              printf '```bash\nsha256sum -c SHA256SUMS\n./agt --version\n```\n'
-            } > "$NOTES_FILE"
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --verify-tag \
-              --title "agt ${VERSION}" \
-              --notes-file "$NOTES_FILE"
-            rm -f "$NOTES_FILE"
-          fi
+          NOTES_FILE="$(mktemp)"
+          {
+            printf 'Standalone `agt` %s CLI release for searching, installing, creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.\n\n' "$VERSION"
+            printf '### Included Prebuilt Archives\n\n'
+            printf -- '- `agt-linux-x86_64-%s.tar.gz` (Linux `x86_64`)\n' "$VERSION"
+            printf -- '- `agt-macos-aarch64-%s.tar.gz` (macOS `aarch64`)\n\n' "$VERSION"
+            printf '### Verification\n\n'
+            printf 'Download the archive and its matching `.sha256` file. Run the check for your platform before extraction.\n\n'
+            printf 'Linux `sha256sum -c agt-linux-x86_64-%s.tar.gz.sha256`\n\n' "$VERSION"
+            printf 'macOS `shasum -a 256 -c agt-macos-aarch64-%s.tar.gz.sha256`\n' "$VERSION"
+          } > "$NOTES_FILE"
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --verify-tag --latest \
+            --title "agt ${VERSION}" \
+            --notes-file "$NOTES_FILE"
+          rm -f "$NOTES_FILE"

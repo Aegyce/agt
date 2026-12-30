@@ -50,6 +50,8 @@ Every `.agt` source tree is organized into explicit, whitelisted sections:
 
 ## 4. `agent.toml` Schema
 
+Marketplace submissions from developers must set `kind = "domain"`. The two built-in agents have reserved values. Aesy uses `general` and Aeco uses `collaboration`.
+
 ```toml
 schema_version = "aegyce-agent/1"
 agent_id = "my-agent"
@@ -58,7 +60,7 @@ display_name = "My Agent"
 summary = "Concise one-line description of what this agent does."
 # large_package_reason = "Optional explanation required for >0.5 GiB releases."
 icon = "assets/icon.svg"
-kind = "domain" # "general" | "collaboration" | "domain"
+kind = "domain"
 knowledge = "knowledge/index.toml"
 memory = "memory/schema.toml"
 skills = ["starter"]
