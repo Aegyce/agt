@@ -110,18 +110,17 @@ agt install <SPEC> \
 
 使用发布镜像时，`source_repository`决定仓库身份，`repository`指向发布资产。安装时还会核对归档的发布者命名空间、`agent_source_id`、版本和包名。
 
-按 `(priority, id)` 升序查询已启用软件源（或显式 `--repo` / `--catalog`），支持按文本、`kind:<类型>` 与 `@<命名空间>` 筛选。
+按`(priority, id)`升序查询已启用的软件源。可用`--repo`或`--catalog`指定单个源。
 
 ```bash
-agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--kind general|collaboration|domain] [--json]
+agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--json]
 ```
 
 | 参数 / 选项 | 必需 | 说明 |
 | --- | --- | --- |
-| `[QUERY...]` | 否 | 可选查询词（支持自由文本、`kind:<类型>` 与 `@<命名空间>`）。 |
+| `[QUERY...]` | 否 | 按空格分隔UID、关键词和`@<命名空间>`，结果须匹配所有查询词。 |
 | `--catalog <URL_OR_PATH>` | 否 | 显式无凭据HTTPS目录地址或本地 `catalog.json` 路径。 |
 | `--repo <ID>` | 否 | 仅检索指定已启用软件源ID。 |
-| `--kind <KIND>` | 否 | 按Agent类型筛选（`general`、`collaboration` 或 `domain`）。 |
 | `--json` | 否 | 输出结构化JSON（`{"catalog": "...", "repos": [...], "count": N, "agents": [...]}`）。 |
 
 ---
@@ -176,7 +175,7 @@ agt init <DIR> --name <SLUG> --namespace <NS> \
 | `--name <SLUG>` | 是 | — | 小写连字符格式的能力包名称（`[a-z0-9-]`）。 |
 | `--namespace <NS>` | 是 | — | 小写连字符格式的发布者命名空间（`system` 保留禁用）。 |
 | `--display-name <NAME>` | 否 | `--name` 转标题格式 | 写入 `agent.toml` 与模板文件的可读显示名称。 |
-| `--kind <KIND>` | 否 | `domain` | Agent 类型：`general`、`collaboration` 或 `domain`。 |
+| `--kind <KIND>` | 否 | `domain` | 开发者上架时保留默认的`domain`。官方内置的Aesy和Aeco分别使用`general`和`collaboration`。 |
 | `--python <MINOR>` | 否 | `3.12` | 受控 Python 次版本号（`3.11`、`3.12`、`3.13` 或 `3.14`）。 |
 
 默认生成：`agent.toml`、`rules/AGENT.md`、`skills/starter/SKILL.md`、`knowledge/index.toml`、`knowledge/overview.md`、`memory/schema.toml`、`assets/icon.svg`、`README.md`、`LICENSE` 与 `COMMERCIAL-LICENSE.md`。

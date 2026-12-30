@@ -9,7 +9,7 @@ Built in pure Rust with `#![forbid(unsafe_code)]` and pure-Rust HTTPS (`rustls` 
 ## Key Capabilities
 
 - **DNF-Style Multi-Repository Configuration (`agt repo`)**: Manage system (`/etc/agt/agt.toml`, `/etc/agt/repos.d/*.toml`) and user (`~/.config/agt/config.toml`, `~/.config/agt/repos.d/*.toml`) repositories with `agt repo list|add|remove|enable|disable`. Repositories resolve in ascending `priority` order (then `id`), support per-repo fallback URLs and `trust_dir`, and allow user overrides (including `enabled = false` to disable a system repository).
-- **Marketplace Search (`agt search`)**: Query enabled repositories (or an explicit `--repo <id>` / `--catalog <url|path>`) by free text, `kind:<kind>`, or `@<namespace>`.
+- **Marketplace Search (`agt search`)**: Query enabled repositories (or an explicit `--repo <id>` / `--catalog <url|path>`) by UID, keyword, or `@<namespace>`.
 - **Verified Installation (`agt install`)**: Use `agt search` to check the source repository and its UID. Install agents by `<agent_uid>`, `<agent_uid>@<X.Y>`, or local `.agt` file. Remote/repository installs ALWAYS enforce byte-exact SHA-256 digests plus full offline X.509 certificate chains, CRLs, `revoked_keys`, and `certified` namespace policy (unsigned remote packages are strictly forbidden). Automatically hands off to `aegyce agent install` when an Aegyce OS runtime is present, or installs cleanly into a local managed directory (`~/.local/share/agt`). Local developer unsigned `.agt` archives can be trial-installed via `--allow-unsigned` after full structural and security guard checks (and local console administrator confirmation on Aegyce OS).
 - **Installed Inventory (`agt list`, `agt remove`)**: List installed agents (delegating to `aegyce agent list` on Aegyce OS or reading the local `registry.json` elsewhere) and remove locally managed standalone agents.
 - **Scaffold (`agt init`)**: Generate a spec-compliant `.agt` source directory ready to pack immediately.
@@ -65,7 +65,7 @@ agt repo enable official
 
 # 4. List available agents across enabled repositories (or filter with --repo)
 agt search
-agt search kind:domain @aegyce --repo official
+agt search codecraft @aegyce --repo official
 
 # 5. Verify and install an official agent (auto-detects Aegyce OS runtime or installs to ~/.local/share/agt)
 agt install 7c3067675264786c
@@ -84,7 +84,7 @@ agt remove 7c3067675264786c --target local
 
 ```bash
 # 1. Scaffold a new .agt agent package
-agt init ./my-agent --name my-agent --namespace acme --kind domain --python 3.12
+agt init ./my-agent --name my-agent --namespace acme --python 3.12
 
 # 2. Pack into a deterministic unsigned .agt archive
 agt pack ./my-agent --output my-agent-1.0.agt

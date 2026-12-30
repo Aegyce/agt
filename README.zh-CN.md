@@ -9,7 +9,7 @@
 ## 核心能力
 
 - **类DNF多源配置（`agt repo`）**：支持系统级（`/etc/agt/agt.toml`、`/etc/agt/repos.d/*.toml`）与用户级（`~/.config/agt/config.toml`、`~/.config/agt/repos.d/*.toml`）多源配置与 `agt repo list|add|remove|enable|disable` 管理。按 `priority` 升序（其次 `id`）依次查询与回退，支持单源多备选URL、每源独立 `trust_dir` 以及用户级覆盖与禁用（`enabled = false`）。
-- **市场检索（`agt search`）**：查询全部启用源（或通过 `--repo <id>` / `--catalog <url|path>` 指定单源），支持关键词、`kind:<类型>` 与 `@<命名空间>` 组合筛选。
+- **市场检索（`agt search`）**：用UID、关键词或`@<命名空间>`查找智能体。默认查询全部启用源，也可用`--repo <id>`或`--catalog <url|path>`指定单个源。
 - **验签安装（`agt install`）**：用`agt search`确认来源仓库和UID。支持按`<agent_uid>`、`<agent_uid>@<X.Y>`或本地`.agt`文件安装。远程源安装始终强制校验精确SHA-256摘要与完整离线X.509证书链、CRL吊销列表、`revoked_keys` 及 `certified` 命名空间策略（严禁远程未签名包）；检测到Aegyce OS运行时后自动安全移交 `aegyce agent install`，否则解包至本地托管目录（`~/.local/share/agt`）。本地开发未签名 `.agt` 包在通过全部完整性与安全守卫校验后，可显式使用 `--allow-unsigned` 试装（在Aegyce OS上同时须经本机控制台管理员密码确认）。
 - **已装清单与移除（`agt list`、`agt remove`）**：查看已安装的 Agent（在 Aegyce OS 上自动委托 `aegyce agent list`，独立环境读取本地 `registry.json`），并支持移除本地独立安装的 Agent。
 - **初始化脚手架（`agt init`）**：一键生成符合规范、可直接打包的 `.agt` 源码目录。
@@ -65,7 +65,7 @@ agt repo enable official
 
 # 4. 检索全部启用源（或通过--repo指定单源）
 agt search
-agt search kind:domain @aegyce --repo official
+agt search codecraft @aegyce --repo official
 
 # 5. 验签并安装官方Agent（自动识别Aegyce OS运行时，或在无运行时环境安装至~/.local/share/agt）
 agt install 7c3067675264786c
@@ -84,7 +84,7 @@ agt remove 7c3067675264786c --target local
 
 ```bash
 # 1. 初始化一个新的 .agt Agent 源码目录
-agt init ./my-agent --name my-agent --namespace acme --kind domain --python 3.12
+agt init ./my-agent --name my-agent --namespace acme --python 3.12
 
 # 2. 打包为确定性未签名 .agt 归档
 agt pack ./my-agent --output my-agent-1.0.agt

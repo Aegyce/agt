@@ -183,7 +183,7 @@ enum Command {
     },
     /// Search agents across enabled repositories or an explicit catalog.
     Search {
-        /// Optional query tokens (free text, kind:<kind>, or @<namespace>).
+        /// Find agents by UID, keyword, or @<namespace>.
         query: Vec<String>,
         /// Marketplace catalog HTTPS URL or local catalog.json file path (overrides configured repos).
         #[arg(long)]
@@ -191,9 +191,6 @@ enum Command {
         /// Query only the named configured repository ID.
         #[arg(long)]
         repo: Option<String>,
-        /// Filter by agent kind.
-        #[arg(long, value_enum)]
-        kind: Option<KindArg>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -407,15 +404,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             query,
             catalog,
             repo,
-            kind,
             json,
-        } => cmd_search(
-            &query,
-            catalog.as_deref(),
-            repo.as_deref(),
-            kind.map(|v| AgentKind::from(v).as_str()),
-            json,
-        ),
+        } => cmd_search(&query, catalog.as_deref(), repo.as_deref(), json),
         Command::List { target, dir, json } => {
             cmd_list(target.map(Into::into), dir.as_deref(), json)
         }
@@ -920,12 +910,11 @@ fn cmd_search(
     query_parts: &[String],
     catalog: Option<&str>,
     repo: Option<&str>,
-    kind: Option<&str>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let joined = query_parts.join(" ");
     let query = (!joined.trim().is_empty()).then_some(joined.as_str());
-    let report = search_repositories(&ConfigPaths::from_env(), query, kind, catalog, repo)?;
+    let report = search_repositories(&ConfigPaths::from_env(), query, catalog, repo)?;
     emit(&report, json, print_search)?;
     Ok(())
 }

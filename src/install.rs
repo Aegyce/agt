@@ -615,58 +615,31 @@ fn load_single_catalog_with_timeout(
     })
 }
 
-/// Filters catalog entries by optional `--kind` and query tokens (`text`, `kind:<k>`, `@<ns>`).
-pub fn search_catalog(
-    loaded: &LoadedCatalog,
-    query: Option<&str>,
-    kind_filter: Option<&str>,
-) -> SearchReport {
-    let kind_lc = kind_filter.map(str::to_ascii_lowercase);
-    let tokens: Vec<String> = query
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect();
-
-    let agents: Vec<CatalogAgent> = loaded
+/// Matches every keyword or publisher constraint, in any order.
+pub fn search_catalog(loaded: &LoadedCatalog, query: Option<&str>) -> SearchReport {
+    let query = query.unwrap_or_default().to_ascii_lowercase();
+    let terms = query.split_whitespace();
+    let agents: Vec<_> = loaded
         .catalog
         .agents
         .iter()
         .filter(|agent| {
-            if let Some(ref k) = kind_lc
-                && !agent.kind.eq_ignore_ascii_case(k)
-            {
-                return false;
-            }
-            for token in &tokens {
-                if let Some(val) = token.strip_prefix("kind:") {
-                    if val.is_empty() || !agent.kind.eq_ignore_ascii_case(val) {
-                        return false;
-                    }
-                } else if let Some(ns) = token.strip_prefix('@') {
-                    if ns.is_empty() || !agent.publisher_namespace.eq_ignore_ascii_case(ns) {
-                        return false;
-                    }
-                } else {
-                    let haystacks = [
-                        agent.agent_uid.as_str(),
-                        agent.package_slug.as_str(),
-                        agent.source_label(),
-                        agent.display_name.as_str(),
-                        agent.kind.as_str(),
-                        agent.publisher_namespace.as_str(),
-                        agent.summary.en.as_str(),
-                        agent.summary.zh_cn.as_str(),
-                    ];
-                    if !haystacks
-                        .iter()
-                        .any(|text| text.to_ascii_lowercase().contains(token.as_str()))
-                    {
-                        return false;
-                    }
+            terms.clone().all(|term| {
+                if let Some(ns) = term.strip_prefix('@') {
+                    return agent.publisher_namespace.eq_ignore_ascii_case(ns);
                 }
-            }
-            true
+                [
+                    agent.agent_uid.as_str(),
+                    agent.package_slug.as_str(),
+                    agent.source_label(),
+                    agent.display_name.as_str(),
+                    agent.publisher_namespace.as_str(),
+                    agent.summary.en.as_str(),
+                    agent.summary.zh_cn.as_str(),
+                ]
+                .iter()
+                .any(|field| field.to_ascii_lowercase().contains(term))
+            })
         })
         .cloned()
         .collect();
@@ -683,7 +656,6 @@ pub fn search_catalog(
 pub fn search_repositories(
     paths: &ConfigPaths,
     query: Option<&str>,
-    kind_filter: Option<&str>,
     catalog_override: Option<&str>,
     repo_filter: Option<&str>,
 ) -> Result<SearchReport, PackageError> {
@@ -693,7 +665,7 @@ pub fn search_repositories(
     let resolved = load_resolved_config(paths)?;
     if let Some(source) = catalog_override {
         let loaded = load_single_catalog_with_timeout(source, resolved.config.timeout_secs)?;
-        return Ok(search_catalog(&loaded, query, kind_filter));
+        return Ok(search_catalog(&loaded, query));
     }
 
     let selected = select_repositories(&resolved, repo_filter)?;
@@ -708,7 +680,7 @@ pub fn search_repositories(
             Ok(loaded) => {
                 queried_repos.push(repo.id.clone());
                 catalog_displays.push(loaded.source_display.clone());
-                let partial = search_catalog(&loaded, query, kind_filter);
+                let partial = search_catalog(&loaded, query);
                 for mut agent in partial.agents {
                     let key = (agent.agent_uid.clone(), agent.version.clone());
                     if seen.insert(key) {

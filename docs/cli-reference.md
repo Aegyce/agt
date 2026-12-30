@@ -110,18 +110,17 @@ The first 16 lowercase hex digits of the SHA-256 digest of the normalized source
 
 For a mirrored release, `source_repository` determines identity and `repository` locates the release asset. Installation also checks the archive's publisher namespace, `agent_source_id`, version and declared package slug.
 
-Query enabled repositories in ascending `(priority, id)` order (or an explicit `--repo` / `--catalog`) and filter entries by free text, `kind:<kind>`, or `@<namespace>`.
+Query enabled repositories in ascending `(priority, id)` order (or an explicit `--repo` / `--catalog`) and match all search terms.
 
 ```bash
-agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--kind general|collaboration|domain] [--json]
+agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--json]
 ```
 
 | Argument / Flag | Required | Description |
 | --- | --- | --- |
-| `[QUERY...]` | No | Optional whitespace-separated filter tokens (`text`, `kind:<kind>`, or `@<namespace>`). |
+| `[QUERY...]` | No | A space-separated list of UIDs, keywords, or `@<namespace>` terms. |
 | `--catalog <URL_OR_PATH>` | No | Explicit credential-free HTTPS catalog URL or local `catalog.json` path. |
 | `--repo <ID>` | No | Restrict search to a single enabled repository ID. |
-| `--kind <KIND>` | No | Filter by agent kind (`general`, `collaboration`, or `domain`). |
 | `--json` | No | Emit structured JSON output (`{"catalog": "...", "repos": [...], "count": N, "agents": [...]}`). |
 
 ---
@@ -176,7 +175,7 @@ agt init <DIR> --name <SLUG> --namespace <NS> \
 | `--name <SLUG>` | Yes | — | Lowercase kebab-case package name (`[a-z0-9-]`). |
 | `--namespace <NS>` | Yes | — | Lowercase kebab-case publisher namespace (`system` is reserved). |
 | `--display-name <NAME>` | No | Title-cased `--name` | Human-readable display name written to `agent.toml` and starter files. |
-| `--kind <KIND>` | No | `domain` | Agent classification: `general`, `collaboration`, or `domain`. |
+| `--kind <KIND>` | No | `domain` | Keep the default `domain` for Marketplace submissions. The built-in Aesy and Aeco agents use `general` and `collaboration`, respectively. |
 | `--python <MINOR>` | No | `3.12` | Managed Python minor version (`3.11`, `3.12`, `3.13`, or `3.14`). |
 
 Generated files: `agent.toml`, `rules/AGENT.md`, `skills/starter/SKILL.md`, `knowledge/index.toml`, `knowledge/overview.md`, `memory/schema.toml`, `assets/icon.svg`, `README.md`, `LICENSE`, and `COMMERCIAL-LICENSE.md`.

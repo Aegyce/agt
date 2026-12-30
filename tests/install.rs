@@ -435,13 +435,12 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["count"], 2);
 
-    // 2. Search by kind: and @namespace and free text
+    // 2. Combine a publisher with a keyword.
     let out = agt_cmd_isolated(&fx.root)
         .args([
             "search",
-            "kind:domain",
-            "@aesy",
-            "compatibility",
+            "@AESY",
+            "Compatibility",
             "--catalog",
             fx.catalog_path.to_str().unwrap(),
             "--json",
@@ -453,14 +452,13 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert_eq!(report["count"], 1);
     assert_eq!(report["agents"][0]["package_slug"], "demo-domain");
 
-    // 3. Search with --kind flag and crisp table output
+    // 3. Resolve a UID in the table output.
     let out = agt_cmd_isolated(&fx.root)
         .args([
             "search",
             "--catalog",
             fx.catalog_path.to_str().unwrap(),
-            "--kind",
-            "general",
+            &uid("demo-general"),
         ])
         .output()
         .unwrap();
