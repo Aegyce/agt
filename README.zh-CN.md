@@ -2,22 +2,15 @@
 
 [![简体中文（当前）](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-8C2F39?style=flat-square)](README.zh-CN.md) [![English (available)](https://img.shields.io/badge/English-555555?style=flat-square)](README.md)
 
-**`agt`**（`1.0`）是独立、零守护进程的纯 Rust 命令行工具与库，用于检索、安装、管理、创建、打包、签名、验证、查看与安全解包 **Aegyce `.agt`** Agent 能力包（`format_version = "agt/1"`、`schema_version = "aegyce-agent/1"`）。
+**agt**是管理Aegyce智能体包的命令行工具和Rust库。你可以用它安装智能体，也可以把自己的工具和技能打包成带签名的`.agt`文件。
 
-`agt` 强制禁用 `unsafe` 代码（`unsafe_code = "forbid"`），采用纯 Rust HTTPS 栈（`rustls` + `webpki-roots`），无需守护进程或外部 OpenSSL 运行时依赖即可在 Linux 与 macOS 运行；内置官方发布者根证书，并与 [Aegyce OS](https://github.com/Aegyce/Aegyce) `1.0` 保持字节级格式兼容。
+- **安装前查看内容**。用`agt inspect`直接查看包中声明的工具和权限，无需解包。用`agt verify`校验文件完整性，并根据指定的信任目录验证发布者签名。
+- **安装智能体**。用`agt search`找到来源仓库的UID，再把UID交给`agt install`。安装前，agt会对照目录校验下载的文件并核验发布者身份。
+- **分享自己的智能体**。用`agt init`创建项目，用`agt pack`生成可复现的归档，再用`agt sign`签名。
 
-## 核心能力
+命令行工具可在Linux和macOS上独立运行，无需常驻服务。在[Aegyce OS](https://github.com/Aegyce/Aegyce)上，agt可将安装交给系统处理。
 
-- **类DNF多源配置（`agt repo`）**：支持系统级（`/etc/agt/agt.toml`、`/etc/agt/repos.d/*.toml`）与用户级（`~/.config/agt/config.toml`、`~/.config/agt/repos.d/*.toml`）多源配置与 `agt repo list|add|remove|enable|disable` 管理。按 `priority` 升序（其次 `id`）依次查询与回退，支持单源多备选URL、每源独立 `trust_dir` 以及用户级覆盖与禁用（`enabled = false`）。
-- **市场检索（`agt search`）**：用UID、关键词或`@<命名空间>`查找智能体。默认查询全部启用源，也可用`--repo <id>`或`--catalog <url|path>`指定单个源。
-- **验签安装（`agt install`）**：用`agt search`确认来源仓库和UID。支持按`<agent_uid>`、`<agent_uid>@<X.Y>`或本地`.agt`文件安装。远程源安装始终强制校验精确SHA-256摘要与完整离线X.509证书链、CRL吊销列表、`revoked_keys` 及 `certified` 命名空间策略（严禁远程未签名包）；检测到Aegyce OS运行时后自动安全移交 `aegyce agent install`，否则解包至本地托管目录（`~/.local/share/agt`）。本地开发未签名 `.agt` 包在通过全部完整性与安全守卫校验后，可显式使用 `--allow-unsigned` 试装（在Aegyce OS上同时须经本机控制台管理员密码确认）。
-- **已装清单与移除（`agt list`、`agt remove`）**：查看已安装的 Agent（在 Aegyce OS 上自动委托 `aegyce agent list`，独立环境读取本地 `registry.json`），并支持移除本地独立安装的 Agent。
-- **初始化脚手架（`agt init`）**：一键生成符合规范、可直接打包的 `.agt` 源码目录。
-- **确定性打包（`agt pack`）**：编译无压缩存储的 `META-INF/descriptor.pb`，生成规范化 `META-INF/manifest.json`（含 `tree_sha256` 与 `descriptor_sha256`），并强制执行路径、权限、预编译二进制、私钥与 Python shebang 安全守卫。
-- **密码学签名（`agt sign`）**：附加分离式 RFC 5652 CMS Ed25519 签名（`META-INF/signature.cms`）、发布者证书（`META-INF/signer.der`）以及可选中间证书链（`META-INF/chain/*.der`）。
-- **完整性与信任链校验（`agt verify`）**：逐文件复算哈希与 `META-INF/descriptor.pb` 字节一致性，校验 Ed25519 CMS 签名，并按信任目录验证 RFC 5280 证书链、CRL 吊销列表与发布者策略。
-- **免解包检查（`agt inspect`）**：直接读取 `META-INF/manifest.json` 与 `META-INF/descriptor.pb`，快速查看 Skill、工具、钩子、MCP 服务、Python 版本、权限与签名状态。
-- **安全解包（`agt unpack`）**：先完成完整性与可选签名验证，再安全解压至干净目录（拒绝路径穿越、符号链接、预编译二进制与 ZIP 炸弹），方便在 Aegyce OS 之外审查或复用能力包内容。
+[下载agt](https://github.com/Aegyce/agt/releases/latest) · [命令参考](docs/cli-reference.zh-CN.md) · [能力包格式](docs/spec.zh-CN.md)
 
 ## 安装方式
 
@@ -31,7 +24,6 @@
 sha256sum -c agt-linux-x86_64-1.0.tar.gz.sha256
 tar -xzf agt-linux-x86_64-1.0.tar.gz
 ./agt-linux-x86_64-1.0/agt --version
-# agt 1.0
 ```
 
 **macOS (`aarch64`)**
@@ -40,7 +32,6 @@ tar -xzf agt-linux-x86_64-1.0.tar.gz
 shasum -a 256 -c agt-macos-aarch64-1.0.tar.gz.sha256
 tar -xzf agt-macos-aarch64-1.0.tar.gz
 ./agt-macos-aarch64-1.0/agt --version
-# agt 1.0
 ```
 
 ### 从源码编译
@@ -52,7 +43,6 @@ git clone https://github.com/Aegyce/agt.git
 cd agt
 cargo build --release --locked
 ./target/release/agt --version
-# agt 1.0
 ```
 
 ## 快速上手
@@ -84,7 +74,7 @@ agt install 7c3067675264786c
 # 6. 试装本地开发未签名.agt包
 #    （始终执行完整ZIP、agent.toml、descriptor.pb与安全守卫校验；
 #     在Aegyce OS上会自动透传--allow-unsigned，并须由本机控制台管理员密码确认）
-agt install ./my-agent-1.0.agt --allow-unsigned
+agt install ./my-agent.agt --allow-unsigned
 
 # 7. 查看已安装清单与移除本地独立安装的Agent
 agt list
@@ -98,25 +88,25 @@ agt remove 7c3067675264786c --target local
 agt init ./my-agent --name my-agent --namespace acme --python 3.12
 
 # 2. 打包为确定性未签名 .agt 归档
-agt pack ./my-agent --output my-agent-1.0.agt
+agt pack ./my-agent --output my-agent.agt
 
 # 3. 免解包查看元数据
-agt inspect my-agent-1.0.agt
+agt inspect my-agent.agt
 
 # 4. 校验归档完整性与编译态描述文件一致性
-agt verify my-agent-1.0.agt
+agt verify my-agent.agt
 
 # 5. 使用 Ed25519 发布者证书与 PKCS#8 私钥签名
-agt sign my-agent-1.0.agt \
+agt sign my-agent.agt \
   --cert publisher.pem \
   --key publisher.key \
-  --output my-agent-1.0-signed.agt
+  --output my-agent-signed.agt
 
 # 6. 对照发布者信任目录（publishers.pem、revocations.pem、policy.json）验签
-agt verify --trust-dir ./trust my-agent-1.0-signed.agt --json
+agt verify --trust-dir ./trust my-agent-signed.agt --json
 
 # 7. 先验签后安全解包至干净目录，便于外部审查或复用
-agt unpack my-agent-1.0-signed.agt --output ./unpacked-agent --verify-trust-dir ./trust
+agt unpack my-agent-signed.agt --output ./unpacked-agent --verify-trust-dir ./trust
 ```
 
 ## 作为 Rust 库集成
