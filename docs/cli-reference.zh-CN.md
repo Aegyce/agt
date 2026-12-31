@@ -74,10 +74,11 @@ agt repo disable <ID> [--system] [--json]
 
 ## `agt install`
 
-使用`agt search`核对源码仓库，复制UID安装。例如，运行`agt install 8dc971602a8a81da`安装AppCompat。也可以指定两位版本号或本地归档路径。
+运行`agt install aegyce@app-compat`安装Aegyce发布的AppCompat。agt默认按优先级查找软件源，安装首个匹配源中的最新版本。要安装1.0版，运行`agt install aegyce@app-compat -v 1.0`。`-v 1.0`也可写作`--pkg-version 1.0`。查看工具自身版本用`agt --version`。
 
 ```bash
 agt install <SPEC> \
+  [--pkg-version <X.Y>] \
   [--catalog <URL_OR_PATH>] \
   [--repo <ID>] \
   [--trust-dir <DIR>] \
@@ -90,7 +91,8 @@ agt install <SPEC> \
 
 | 参数 / 选项 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `<SPEC>` | 是 | — | `<agent_uid>`、`<agent_uid>@<X.Y>` 或本地 `.agt` 文件路径。 |
+| `<SPEC>` | 是 | — | `<发布者命名空间>@<包名>`、可唯一定位的包名、仓库UID或本地`.agt`文件路径。 |
+| `-v`、`--pkg-version <X.Y>` | 否 | 首个匹配源中的最新版 | 指定确切版本。安装本地文件或使用`<agent_uid>@<X.Y>`、`<package_slug>@<X.Y>`时不能再加此选项。 |
 | `--catalog <URL_OR_PATH>` | 否 | 已配置软件源 | 显式无凭据HTTPS目录地址或本地 `catalog.json` 路径（不可与 `--repo` 同时使用）。 |
 | `--repo <ID>` | 否 | 全部启用源 | 仅查询指定的已启用软件源ID，否则按 `(priority, id)` 升序依次查询与回退。 |
 | `--trust-dir <DIR>` | 否 | 自动解析 | 显式信任目录（包含 `publishers.pem` 及可选 `revocations.pem`、`policy.json`），优先级高于单源 `trust_dir`、全局 `trust_dir`、`/etc/aegyce-runtime/publishers/` 与编译内置官方根证书。 |
@@ -127,7 +129,9 @@ agt install ./app-compat-1.0.agt
 
 ## `agt search`
 
-`agent_uid`取规范化源码仓库地址的SHA-256摘要前16位小写十六进制字符。目录中的`package_slug`对应包内的`agent_id`。不同发布者的智能体可以同名。名称唯一时也可以按名称安装，遇到同名条目时，按提示选择仓库UID。形如16位小写十六进制数的参数按UID解析。
+运行`agt search aegyce@app-compat`按发布者和包名精确查找。多个发布者使用相同包名时，即使指定了版本，安装命令也要写明发布者。目录中的`package_slug`对应包内的`agent_id`。
+
+仓库UID（`agent_uid`）取规范化源码仓库地址的SHA-256摘要前16位小写十六进制字符。单独输入这种格式的值时，agt按仓库UID查找。
 
 使用发布镜像时，`source_repository`决定仓库身份，`repository`指向发布资产。安装时还会核对归档的发布者命名空间、`agent_source_id`、版本和包名。
 
@@ -139,7 +143,7 @@ agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--json]
 
 | 参数 / 选项 | 必需 | 说明 |
 | --- | --- | --- |
-| `[QUERY...]` | 否 | 按空格分隔UID、关键词和`@<命名空间>`，结果须匹配所有查询词。 |
+| `[QUERY...]` | 否 | 按空格分隔`<发布者命名空间>@<包名>`、`@<命名空间>`、UID或关键词，结果须匹配所有查询词。 |
 | `--catalog <URL_OR_PATH>` | 否 | 显式无凭据HTTPS目录地址或本地 `catalog.json` 路径。 |
 | `--repo <ID>` | 否 | 仅检索指定已启用软件源ID。 |
 | `--json` | 否 | 输出结构化JSON（`{"catalog": "...", "repos": [...], "count": N, "agents": [...]}`）。 |

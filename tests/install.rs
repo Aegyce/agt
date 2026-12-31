@@ -197,6 +197,20 @@ fn build_fixture() -> MarketplaceFixture {
         Some(inter_cert.pem().as_bytes()),
     )
     .unwrap();
+    let older = Archive::unsigned(
+        general_unsigned.manifest.source.clone(),
+        "0.9",
+        &general_unsigned.payload(),
+    )
+    .unwrap();
+    let older = sign_archive(
+        &older,
+        leaf_aegyce_pem.as_bytes(),
+        &Zeroizing::new(leaf_aegyce_key.as_bytes().to_vec()),
+        Some(inter_cert.pem().as_bytes()),
+    )
+    .unwrap();
+    fs::write(root.join("older.agt"), older.bytes()).unwrap();
 
     let domain_unsigned = build_pkg("demo-domain", "aesy", "Demo Domain", AgentKind::Domain);
     let domain_signed = sign_archive(
@@ -775,6 +789,7 @@ fn equal_slugs_have_independent_search_install_and_removal() {
     let first = uid("demo-general");
     for (query, count) in [
         ("demo-general", 2),
+        ("aesy@demo-general", 1),
         ("example/another-repo", 1),
         (&other, 1),
     ] {
@@ -787,16 +802,65 @@ fn equal_slugs_have_independent_search_install_and_removal() {
     let ambiguous = run(&["install", "demo-general@1.0"]);
     let reason = String::from_utf8(ambiguous.stderr).unwrap();
     assert!(!ambiguous.status.success() && !base.exists());
-    for text in [&first, &other, "example/another-repo", "acme/demo-general"] {
+    for text in [
+        &first,
+        &other,
+        "example/another-repo",
+        "acme/demo-general",
+        "aegyce@demo-general",
+        "aesy@demo-general",
+    ] {
         assert!(reason.contains(text), "{reason}");
     }
-    for selector in [first.clone(), format!("{other}@1.0")] {
-        let installed = run(&["install", &selector]);
+    let mut old = catalog["agents"][0].clone();
+    old["version"] = "0.9".into();
+    old["asset_name"] = "older.agt".into();
+    old["sha256"] = digest(&fs::read(fx.root.join("older.agt")).unwrap()).into();
+    catalog["agents"].as_array_mut().unwrap().insert(0, old);
+    fs::write(&fx.catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    for (args, error) in [
+        (["demo-general", "-v", "0.9"], "ambiguous"),
+        (["aesy@demo-general", "-v", "0.9"], "not found"),
+        (["unknown@demo-general", "-v", "1.0"], "not found"),
+        (
+            ["aegyce@demo-general", "-v", "1.0.0"],
+            "invalid agent version",
+        ),
+        (["demo-general@1.0", "-v", "0.9"], "only once"),
+        (["./older.agt", "-v", "0.9"], "local file"),
+    ] {
+        let out = run(&["install", args[0], args[1], args[2]]);
+        let reason = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && reason.contains(error),
+            "{args:?}: {reason}"
+        );
+    }
+    assert!(!base.exists());
+    for (args, id, version) in [
+        (
+            &["install", "aegyce@demo-general", "-v", "0.9"][..],
+            &first,
+            "0.9",
+        ),
+        (&["install", "aegyce@demo-general"], &first, "1.0"),
+        (
+            &["install", "aesy@demo-general", "--pkg-version", "1.0"],
+            &other,
+            "1.0",
+        ),
+        (&["install", &first], &first, "1.0"),
+        (&["install", &format!("{other}@1.0")], &other, "1.0"),
+    ] {
+        let installed = run(args);
         assert!(
             installed.status.success(),
             "{}",
             String::from_utf8_lossy(&installed.stderr)
         );
+        let receipt: serde_json::Value = serde_json::from_slice(&installed.stdout).unwrap();
+        assert_eq!(receipt["agent_uid"], *id);
+        assert_eq!(receipt["version"], version);
     }
     assert!(!run(&["remove", "demo-general"]).status.success());
     let path = |id: &str| {

@@ -74,10 +74,11 @@ agt repo disable <ID> [--system] [--json]
 
 ## `agt install`
 
-Check the source repository with `agt search` and copy its UID. For example, `agt install 8dc971602a8a81da` installs AppCompat. You can also specify a two-part version or a local archive path.
+Use `agt install aegyce@app-compat` to install AppCompat from Aegyce. By default, agt chooses the latest version in the first matching repository by priority. To request version 1.0, run `agt install aegyce@app-compat -v 1.0`. The long form is `--pkg-version 1.0`. Use `agt --version` to check the tool itself.
 
 ```bash
 agt install <SPEC> \
+  [--pkg-version <X.Y>] \
   [--catalog <URL_OR_PATH>] \
   [--repo <ID>] \
   [--trust-dir <DIR>] \
@@ -90,7 +91,8 @@ agt install <SPEC> \
 
 | Argument / Flag | Required | Default | Description |
 | --- | --- | --- | --- |
-| `<SPEC>` | Yes | — | `<agent_uid>`, `<agent_uid>@<X.Y>`, or path to a local `.agt` file. |
+| `<SPEC>` | Yes | — | `<publisher_namespace>@<package_slug>`, a unique package slug, a repository UID, or a local `.agt` path. |
+| `-v`, `--pkg-version <X.Y>` | No | Latest in the first matching repository | Select an exact version. Omit this option for local files and when using `<agent_uid>@<X.Y>` or `<package_slug>@<X.Y>`. |
 | `--catalog <URL_OR_PATH>` | No | Configured repos | Explicit credential-free HTTPS catalog URL or local `catalog.json` path (cannot be combined with `--repo`). |
 | `--repo <ID>` | No | All enabled repos | Query only the named enabled repository ID instead of all enabled repositories in `(priority, id)` order. |
 | `--trust-dir <DIR>` | No | Auto-resolved | Explicit trust directory (`publishers.pem`, optional `revocations.pem` and `policy.json`). Overrides per-repo `trust_dir`, global `trust_dir`, `/etc/aegyce-runtime/publishers/`, and the compiled-in official root CA. |
@@ -127,7 +129,9 @@ When you explicitly install a newer version or a reissue of the same version, th
 
 ## `agt search`
 
-The first 16 lowercase hex digits of the SHA-256 digest of the normalized source repository URL form the `agent_uid`. The catalog's `package_slug` corresponds to the archive's `agent_id`. You can install by slug when it identifies one repository. If several publishers share a slug, choose the UID for the intended repository. A 16-digit lowercase hexadecimal selector always denotes a UID.
+Use `agt search aegyce@app-compat` to find an exact publisher and package slug. If several publishers share a slug, include the publisher in the install command even when specifying a version. The catalog's `package_slug` corresponds to the archive's `agent_id`.
+
+The repository UID (`agent_uid`) is the first 16 lowercase hex digits of the SHA-256 digest of the normalized source repository URL. A bare value in this format selects a repository by UID.
 
 For a mirrored release, `source_repository` determines identity and `repository` locates the release asset. Installation also checks the archive's publisher namespace, `agent_source_id`, version and declared package slug.
 
@@ -139,7 +143,7 @@ agt search [QUERY...] [--catalog <URL_OR_PATH>] [--repo <ID>] [--json]
 
 | Argument / Flag | Required | Description |
 | --- | --- | --- |
-| `[QUERY...]` | No | A space-separated list of UIDs, keywords, or `@<namespace>` terms. |
+| `[QUERY...]` | No | Space-separated terms matching `<publisher_namespace>@<package_slug>`, `@<namespace>`, UIDs, or keywords. |
 | `--catalog <URL_OR_PATH>` | No | Explicit credential-free HTTPS catalog URL or local `catalog.json` path. |
 | `--repo <ID>` | No | Restrict search to a single enabled repository ID. |
 | `--json` | No | Emit structured JSON output (`{"catalog": "...", "repos": [...], "count": N, "agents": [...]}`). |

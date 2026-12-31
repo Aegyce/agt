@@ -5,7 +5,7 @@
 **agt**是管理Aegyce智能体包的命令行工具和Rust库。你可以用它安装智能体，也可以把自己的工具和技能打包成带签名的`.agt`文件。
 
 - **安装前查看内容**。用`agt inspect`直接查看包中声明的工具和权限，无需解包。用`agt verify`校验文件完整性，并根据指定的信任目录验证发布者签名。
-- **安装智能体**。用`agt search`找到来源仓库的UID，再把UID交给`agt install`。安装前，agt会对照目录校验下载的文件并核验发布者身份。
+- **安装智能体**。用`发布者@包名`指定智能体，例如`agt install aegyce@app-compat`。安装前，agt会对照目录校验下载的文件并核验发布者身份。
 - **分享自己的智能体**。用`agt init`创建项目，用`agt pack`生成可复现的归档，再用`agt sign`签名。
 
 命令行工具可在Linux和macOS上独立运行，无需常驻服务。在[Aegyce OS](https://github.com/Aegyce/Aegyce)上，agt可将安装交给系统处理。
@@ -74,10 +74,10 @@ agt repo enable official
 
 # 4. 检索全部启用源（或通过--repo指定单源）
 agt search
-agt search codecraft @aegyce --repo official
+agt search aegyce@codecraft --repo official
 
-# 5. 验签并安装官方Agent（自动识别Aegyce OS运行时，或在无运行时环境安装至~/.local/share/agt）
-agt install 7c3067675264786c
+# 5. 安装最新版。要指定版本，在命令末尾加上-v 1.0或--pkg-version 1.0。
+agt install aegyce@codecraft
 
 # 6. 直接安装从认证仓库下载的签名包
 agt install ./app-compat-1.0.agt
@@ -89,7 +89,7 @@ agt install ./my-agent.agt --allow-unsigned
 
 # 8. 查看已安装清单与移除本地独立安装的Agent
 agt list
-agt remove 7c3067675264786c --target local
+agt remove codecraft --target local
 ```
 
 ### 构建、签名与验证 `.agt` 能力包

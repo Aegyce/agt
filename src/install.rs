@@ -34,7 +34,7 @@ use crate::{
         ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories,
         write_atomic_checked,
     },
-    spec::{agent_id as valid_agent_id, parse_version},
+    spec::{agent_id as valid_agent_id, identifier as valid_namespace, parse_version},
 };
 
 pub use crate::repo::{
@@ -152,7 +152,7 @@ enum AssetSource {
     LocalFile(PathBuf),
 }
 
-/// Parsed install target (repository UID, unique package slug, or local `.agt` file).
+/// Parsed install target (publisher@package, UID, unique slug, or local archive).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallSpec {
     LocalFile(PathBuf),
@@ -516,6 +516,25 @@ pub fn fetch_https_bounded_with_timeout(
     )))
 }
 
+// Reserve version-shaped suffixes for existing slug@X.Y and UID@X.Y commands.
+fn version_suffix(value: &str) -> bool {
+    value.split_once('.').is_some_and(|(major, rest)| {
+        !major.is_empty()
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    })
+}
+
+/// Return a copyable publisher@package argument, or None if the UID is needed.
+pub fn publisher_selector(publisher: &str, slug: &str) -> Option<String> {
+    (valid_namespace(publisher)
+        && !publisher.starts_with('-')
+        && valid_agent_id(slug)
+        && !version_suffix(slug)
+        && !slug.ends_with(".agt"))
+    .then(|| format!("{publisher}@{slug}"))
+}
+
 /// Parses an install `<spec>` into either a local `.agt` file path or a marketplace identifier.
 pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
     let trimmed = spec.trim();
@@ -524,7 +543,7 @@ pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
     }
     if trimmed.contains("://") {
         return Err(invalid(
-            "install target must be an agent_uid or a unique package_slug (optionally @X.Y), or a local .agt file path",
+            "install target must be publisher@package, a UID, a unique package slug, or a local .agt file path",
         ));
     }
     let path = Path::new(trimmed);
@@ -532,14 +551,25 @@ pub fn parse_install_spec(spec: &str) -> Result<InstallSpec, PackageError> {
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.starts_with('.')
-        || path.exists();
+        || (!trimmed.contains('@') && path.exists());
     if looks_like_path {
         return Ok(InstallSpec::LocalFile(path.to_path_buf()));
     }
     let (selector, version) = match trimmed.split_once('@') {
-        Some((selector, version)) => {
+        Some((selector, version)) if version_suffix(version) => {
             parse_version(version)?;
             (selector, Some(version.to_owned()))
+        }
+        Some((publisher, slug)) => {
+            let selector =
+                publisher_selector(&publisher.to_ascii_lowercase(), &slug.to_ascii_lowercase())
+                    .ok_or_else(|| {
+                        invalid("expected publisher@package (use -v X.Y for a version)")
+                    })?;
+            return Ok(InstallSpec::Marketplace {
+                selector,
+                version: None,
+            });
         }
         None => (trimmed, None),
     };
@@ -638,6 +668,9 @@ pub fn search_catalog(loaded: &LoadedCatalog, query: Option<&str>) -> SearchRepo
             terms.clone().all(|term| {
                 if let Some(ns) = term.strip_prefix('@') {
                     return agent.publisher_namespace.eq_ignore_ascii_case(ns);
+                }
+                if let Some((publisher, slug)) = term.split_once('@') {
+                    return agent.publisher_namespace == publisher && agent.package_slug == slug;
                 }
                 [
                     agent.agent_uid.as_str(),
@@ -985,11 +1018,30 @@ pub fn install_agent_with_paths(
     options: &InstallOptions,
     paths: &ConfigPaths,
 ) -> Result<InstallOutcome, PackageError> {
+    install_agent_with_version(options, paths, None)
+}
+
+/// Install a specific marketplace release, or the current release when omitted.
+pub fn install_agent_with_version(
+    options: &InstallOptions,
+    paths: &ConfigPaths,
+    package_version: Option<&str>,
+) -> Result<InstallOutcome, PackageError> {
     if options.catalog.is_some() && options.repo.is_some() {
         return Err(invalid("--catalog and --repo cannot be combined"));
     }
+    let mut spec = parse_install_spec(&options.spec)?;
+    if let Some(requested) = package_version {
+        let InstallSpec::Marketplace { version, .. } = &mut spec else {
+            return Err(invalid("--pkg-version cannot be used with a local file"));
+        };
+        if version.is_some() {
+            return Err(invalid("specify the package version only once"));
+        }
+        parse_version(requested)?;
+        *version = Some(requested.to_owned());
+    }
     let resolved = load_resolved_config(paths)?;
-    let spec = parse_install_spec(&options.spec)?;
     let effective_target = options.target.unwrap_or(resolved.config.default_target);
     let target_bin = resolve_target_bin(effective_target)?;
 
@@ -1023,49 +1075,63 @@ fn install_from_marketplace(
 ) -> Result<InstallOutcome, PackageError> {
     let timeout_secs = resolved.config.timeout_secs;
     let by_uid = is_uid(selector);
+    let (publisher, slug) = selector
+        .split_once('@')
+        .map_or((None, selector), |(p, s)| (Some(p), s));
     let mut matched = None;
     let mut candidates = BTreeMap::new();
-    // Repositories are ordered by priority. A slug can name several distinct
-    // repositories, whereas a UID can stop at the first matching release.
-    let mut consider = |loaded: LoadedCatalog, repo: Option<&RepoConfig>| {
-        let mut first = None;
-        for (i, agent) in loaded.catalog.agents.iter().enumerate() {
-            let key = if by_uid {
-                &agent.agent_uid
-            } else {
-                &agent.package_slug
-            };
-            if key != selector || requested_version.is_some_and(|v| agent.version != v) {
-                continue;
+    // Keep repository priority. A version selects a release, never a publisher.
+    let mut consider =
+        |loaded: LoadedCatalog, repo: Option<&RepoConfig>| -> Result<bool, PackageError> {
+            let mut best = None;
+            for (i, agent) in loaded.catalog.agents.iter().enumerate() {
+                let key = if by_uid {
+                    &agent.agent_uid
+                } else {
+                    &agent.package_slug
+                };
+                if key != slug || publisher.is_some_and(|p| agent.publisher_namespace != p) {
+                    continue;
+                }
+                candidates
+                    .entry(agent.agent_uid.clone())
+                    .or_insert_with(|| {
+                        (
+                            agent.publisher_namespace.clone(),
+                            agent.source_label().to_owned(),
+                        )
+                    });
+                if matched.is_some() || requested_version.is_some_and(|v| agent.version != v) {
+                    continue;
+                }
+                let version = parse_version(&agent.version)?;
+                if best.as_ref().is_none_or(|(_, current)| version > *current) {
+                    best = Some((i, version));
+                }
             }
-            candidates.insert(agent.agent_uid.clone(), agent.source_label().to_owned());
-            first.get_or_insert(i);
-        }
-        if let Some(index) = first {
-            if matched.is_none() {
+            if let Some((index, _)) = best {
                 matched = Some((
                     loaded,
                     index,
                     repo.and_then(|r| r.trust_dir.clone()),
                     repo.map(|r| r.id.clone()),
                 ));
+                return Ok(by_uid);
             }
-            return by_uid;
-        }
-        false
-    };
+            Ok(false)
+        };
     if let Some(source) = options.catalog.as_deref() {
         consider(
             load_single_catalog_with_timeout(source, timeout_secs)?,
             None,
-        );
+        )?;
     } else {
         let selected = select_repositories(resolved, options.repo.as_deref())?;
         let mut failures = Vec::new();
         for repo in &selected {
             match load_repo_catalog(repo, timeout_secs) {
                 Ok(loaded) => {
-                    if consider(loaded, Some(repo)) {
+                    if consider(loaded, Some(repo))? {
                         break;
                     }
                 }
@@ -1085,17 +1151,24 @@ fn install_from_marketplace(
     if candidates.len() > 1 {
         let labels = candidates
             .into_iter()
-            .map(|(uid, source)| format!("{uid} ({source})"))
+            .map(
+                |(uid, (namespace, source))| match publisher_selector(&namespace, slug) {
+                    Some(name) if publisher.is_none() => format!("{name} ({source}, {uid})"),
+                    _ => format!("{uid} ({source})"),
+                },
+            )
             .collect::<Vec<_>>();
         return Err(invalid(format!(
-            "ambiguous package_slug '{selector}'. Install by agent_uid: {}",
+            "ambiguous package_slug '{selector}'. Choose a source: {}",
             labels.join(", ")
         )));
     }
     let (loaded, index, repo_trust_dir, repo_id) = matched.ok_or_else(|| {
+        let version = requested_version
+            .map(|v| format!(" version {v}"))
+            .unwrap_or_default();
         invalid(format!(
-            "agent '{}' not found in marketplace catalog",
-            options.spec
+            "agent '{selector}'{version} not found in marketplace catalog"
         ))
     })?;
     let entry = &loaded.catalog.agents[index];
@@ -1842,6 +1915,19 @@ mod tests {
 
     #[test]
     fn parse_install_spec_variants() {
+        let name = publisher_selector("aegyce", "app-compat").unwrap();
+        assert_eq!(name, "aegyce@app-compat");
+        assert_eq!(
+            parse_install_spec(&name).unwrap(),
+            InstallSpec::Marketplace {
+                selector: name,
+                version: None
+            }
+        );
+        for slug in ["", "1.0", "1.0.0", "demo.agt", "demo@1.0"] {
+            assert!(publisher_selector("aegyce", slug).is_none());
+        }
+        assert!(parse_install_spec("aegyce@app-compat@1.0").is_err());
         assert_eq!(
             parse_install_spec("aesy").unwrap(),
             InstallSpec::Marketplace {

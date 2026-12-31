@@ -5,7 +5,7 @@
 **agt** is a command-line tool and Rust library for working with Aegyce agent packages. Use it to install an agent or turn your own tools and skills into a signed `.agt` file.
 
 - **Before you install**, use `agt inspect` to see the tools and permissions a package declares without unpacking it. Use `agt verify` to check the contents and validate the publisher’s signature against a trust directory.
-- **To install an agent**, find its repository UID with `agt search` and pass it to `agt install`. The installer checks the download against the catalog and verifies the publisher before installing it.
+- **To install an agent**, specify its publisher and package slug, as in `agt install aegyce@app-compat`. The installer checks the download against the catalog and verifies the publisher before installing it.
 - **To share your own agent**, create a project with `agt init`, build a reproducible archive with `agt pack`, and sign it with `agt sign`.
 
 The CLI runs on Linux and macOS without a background service. On [Aegyce OS](https://github.com/Aegyce/Aegyce), it can hand installation over to the system.
@@ -74,10 +74,10 @@ agt repo enable official
 
 # 4. List available agents across enabled repositories (or filter with --repo)
 agt search
-agt search codecraft @aegyce --repo official
+agt search aegyce@codecraft --repo official
 
-# 5. Verify and install an official agent (auto-detects Aegyce OS runtime or installs to ~/.local/share/agt)
-agt install 7c3067675264786c
+# 5. Install the latest release. To select a version, append -v 1.0 or --pkg-version 1.0.
+agt install aegyce@codecraft
 
 # 6. Install a signed release you downloaded from a certified repository
 agt install ./app-compat-1.0.agt
@@ -89,7 +89,7 @@ agt install ./my-agent.agt --allow-unsigned
 
 # 8. List installed agents and remove a locally managed standalone agent
 agt list
-agt remove 7c3067675264786c --target local
+agt remove codecraft --target local
 ```
 
 ### Author, Sign & Verify `.agt` Packages

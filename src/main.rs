@@ -17,7 +17,7 @@ use agt::{
     init::{InitOptions, scaffold_package},
     install::{
         InstallOptions, InstallOutcome, InstallReport, InstallTarget, ListReport, RemoveReport,
-        SearchReport, install_agent, list_agents, remove_agent, search_repositories,
+        SearchReport, install_agent_with_version, list_agents, remove_agent, search_repositories,
     },
     repo::{
         AddRepoOptions, ConfigPaths, RepoListReport, RepoMutationReport, add_repo, list_repos,
@@ -152,8 +152,11 @@ enum Command {
     },
     /// Install an agent from configured repositories or a local .agt archive.
     Install {
-        /// Repository UID or unique package slug (optionally @X.Y), or path to a local .agt file.
+        /// Publisher@package (e.g. aegyce@app-compat), unique package slug, UID, or local .agt file.
         spec: String,
+        /// Install this exact package version from the repository.
+        #[arg(short = 'v', long, value_name = "X.Y")]
+        pkg_version: Option<String>,
         /// Marketplace catalog HTTPS URL or local catalog.json file path (overrides configured repos).
         #[arg(long)]
         catalog: Option<String>,
@@ -181,7 +184,7 @@ enum Command {
     },
     /// Search agents across enabled repositories or an explicit catalog.
     Search {
-        /// Find agents by UID, keyword, or @<namespace>.
+        /// Find agents by publisher@package, UID, keyword, or @<namespace>.
         query: Vec<String>,
         /// Marketplace catalog HTTPS URL or local catalog.json file path (overrides configured repos).
         #[arg(long)]
@@ -381,6 +384,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Repo { action } => cmd_repo(action),
         Command::Install {
             spec,
+            pkg_version,
             catalog,
             repo,
             trust_dir,
@@ -389,17 +393,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             allow_unsigned,
             dry_run,
             json,
-        } => cmd_install(InstallOptions {
-            json,
-            spec,
-            catalog,
-            repo,
-            trust_dir,
-            target: target.map(Into::into),
-            dir,
-            allow_unsigned,
-            dry_run,
-        }),
+        } => cmd_install(
+            InstallOptions {
+                json,
+                spec,
+                catalog,
+                repo,
+                trust_dir,
+                target: target.map(Into::into),
+                dir,
+                allow_unsigned,
+                dry_run,
+            },
+            pkg_version.as_deref(),
+        ),
         Command::Search {
             query,
             catalog,
@@ -916,8 +923,11 @@ fn print_repo_mutation(report: &RepoMutationReport) -> io::Result<()> {
     Ok(())
 }
 
-fn cmd_install(options: InstallOptions) -> Result<(), Box<dyn std::error::Error>> {
-    match install_agent(&options)? {
+fn cmd_install(
+    options: InstallOptions,
+    version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match install_agent_with_version(&options, &ConfigPaths::from_env(), version)? {
         InstallOutcome::DelegatedToAegyce(_) if !options.json => Ok(()),
         InstallOutcome::DelegatedToAegyce(report) | InstallOutcome::Report(report) => {
             emit(&report, options.json, print_install)?;
