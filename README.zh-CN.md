@@ -26,6 +26,14 @@ tar -xzf agt-linux-x86_64-1.0.tar.gz
 ./agt-linux-x86_64-1.0/agt --version
 ```
 
+**Linux (`aarch64`)**
+
+```bash
+sha256sum -c agt-linux-aarch64-1.0.tar.gz.sha256
+tar -xzf agt-linux-aarch64-1.0.tar.gz
+./agt-linux-aarch64-1.0/agt --version
+```
+
 **macOS (`aarch64`)**
 
 ```bash
@@ -71,17 +79,22 @@ agt search codecraft @aegyce --repo official
 # 5. 验签并安装官方Agent（自动识别Aegyce OS运行时，或在无运行时环境安装至~/.local/share/agt）
 agt install 7c3067675264786c
 
-# 6. 试装本地开发未签名.agt包
+# 6. 直接安装从认证仓库下载的签名包
+agt install ./app-compat-1.0.agt
+
+# 7. 试装本地开发未签名.agt包
 #    （始终执行完整ZIP、agent.toml、descriptor.pb与安全守卫校验；
 #     在Aegyce OS上会自动透传--allow-unsigned，并须由本机控制台管理员密码确认）
 agt install ./my-agent.agt --allow-unsigned
 
-# 7. 查看已安装清单与移除本地独立安装的Agent
+# 8. 查看已安装清单与移除本地独立安装的Agent
 agt list
 agt remove 7c3067675264786c --target local
 ```
 
 ### 构建、签名与验证 `.agt` 能力包
+
+本地试用可省略`--namespace acme`。`agt init`会把当前计算机的短主机名写入`agent.toml`。公开发布前请填写自己的发布者命名空间。复制源码和安装归档不会改变发布者。
 
 ```bash
 # 1. 初始化一个新的 .agt Agent 源码目录

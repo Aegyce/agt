@@ -161,6 +161,35 @@ fn cli_version_is_strict_two_part_1_0() {
 }
 
 #[test]
+fn local_init_records_the_creating_host_once_in_the_signed_source_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    let init = Command::new(agt_bin())
+        .arg("init")
+        .arg(&dir)
+        .args(["--name", "desk-tool"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let host = agt::init::local_namespace().unwrap();
+    let archive = Archive::pack(&dir, None).unwrap();
+    assert_eq!(archive.manifest.source.namespace, host);
+    assert_eq!(archive.descriptor_pb().source_namespace, host);
+    let moved = tmp.path().join("moved");
+    fs::rename(dir, &moved).unwrap();
+    let rebuilt = Archive::pack(&moved, None).unwrap();
+    assert_eq!(
+        archive.manifest.agent_source_id,
+        rebuilt.manifest.agent_source_id
+    );
+    assert_eq!(archive.bytes(), rebuilt.bytes());
+}
+
+#[test]
 fn full_cli_round_trip_init_pack_sign_verify_inspect_unpack() {
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("demo-src");

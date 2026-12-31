@@ -4,12 +4,44 @@ use std::{fs, io::Write, path::Path};
 
 use crate::{
     PackageError,
-    guard::{python_version, valid_text},
+    guard::python_version,
     invalid,
     spec::{ARCHITECTURE, AgentKind, identifier},
 };
 
 const CC_BY_NC_4_0_LICENSE: &str = include_str!("../LICENSE");
+
+/// Take the local publisher from the creating machine once. Packing, verifying
+/// and installing read the stored source and never consult the receiving host.
+#[cfg(feature = "cli")]
+pub fn local_namespace() -> Result<String, PackageError> {
+    #[cfg(unix)]
+    let host = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(not(unix))]
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    host_namespace(&host)
+}
+
+#[cfg(any(test, feature = "cli"))]
+fn host_namespace(host: &str) -> Result<String, PackageError> {
+    let short = host
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = short.replace('_', "-");
+    let name = name.trim_matches('-');
+    if !identifier(name) {
+        return Err(invalid("no usable short hostname, specify --namespace"));
+    }
+    Ok(match name {
+        "aegyce" | "system" => format!("local-{name}"),
+        _ => name.to_owned(),
+    })
+}
 
 /// Options controlling `agt init` source directory scaffolding.
 #[derive(Clone, Debug)]
@@ -42,7 +74,7 @@ pub fn scaffold_package(dir: &Path, options: &InitOptions) -> Result<Vec<String>
         .display_name
         .clone()
         .unwrap_or_else(|| title_case(&options.name));
-    if !valid_text(&display_name, 120) {
+    if !crate::guard::valid_display_name(&display_name) {
         return Err(invalid("invalid --display-name"));
     }
 
@@ -315,4 +347,18 @@ This package (`{namespace}/{name}`) is licensed under the Creative Commons Attri
 Commercial use requires a separate written license from the copyright holder, except where applicable law permits the use without permission. This notice does not modify the terms of CC BY-NC 4.0.
 "#
     )
+}
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::host_namespace;
+
+    #[test]
+    fn short_hostnames_drop_domains_and_cannot_claim_reserved_names() {
+        assert_eq!(host_namespace("Desk_07.lab.example").unwrap(), "desk-07");
+        assert_eq!(host_namespace("Aegyce.local").unwrap(), "local-aegyce");
+        assert_eq!(host_namespace("SYSTEM").unwrap(), "local-system");
+        assert!(host_namespace("../bad").is_err());
+        assert!(host_namespace("").is_err());
+    }
 }

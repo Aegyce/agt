@@ -1,12 +1,13 @@
 //! Offline marketplace metadata and the binding between a repository and its signed archive.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     LARGE_ARCHIVE_WARN_BYTES, PackageError,
     guard::valid_large_package_reason,
+    identity::{github_repository, name_key},
     invalid, is_large_archive,
     proto::AgentDescriptorPb,
     spec::{
@@ -127,6 +128,13 @@ impl CatalogAgent {
                 self.agent_uid
             )));
         }
+        let github = github_repository(&self.normalized_repo_url)?;
+        if let Some((owner, _)) = github
+            && !self.repo_owner_login.is_empty()
+            && !owner.eq_ignore_ascii_case(&self.repo_owner_login)
+        {
+            return Err(invalid("catalog owner differs from the source repository"));
+        }
         if self.distribution == "github-release" {
             let source = if self.source_repository.is_empty() {
                 &self.repository
@@ -134,8 +142,9 @@ impl CatalogAgent {
                 &self.source_repository
             };
             let url = source.trim_end_matches('/').to_ascii_lowercase();
-            if !url.starts_with("https://github.com/")
-                || url.strip_suffix(".git").unwrap_or(&url) != self.normalized_repo_url
+            if github.is_none_or(|(owner, _)| {
+                (owner == "aegyce") != (self.publisher_namespace == "aegyce")
+            }) || url.strip_suffix(".git").unwrap_or(&url) != self.normalized_repo_url
             {
                 return Err(invalid(format!(
                     "catalog source repository differs from agent_uid '{}'",
@@ -201,6 +210,9 @@ impl CatalogAgent {
                 "archive agent_id '{}' does not match catalog package_slug '{}'",
                 pb.agent_id, self.package_slug
             )));
+        }
+        if pb.name != self.display_name {
+            return Err(invalid("archive name does not match catalog display_name"));
         }
         if pb.agent_version != self.version {
             return Err(invalid(format!(
@@ -278,7 +290,71 @@ impl Catalog {
                 )));
             }
         }
+        Self::check_publishers(&catalog.agents)?;
         Ok(catalog)
+    }
+
+    /// A publisher may release new versions of one repository but cannot
+    /// reserve the same slug or display name from a second repository.
+    pub fn check_publishers(agents: &[CatalogAgent]) -> Result<(), PackageError> {
+        let mut names = BTreeMap::new();
+        let mut sources = BTreeMap::new();
+        let mut repositories = BTreeMap::new();
+        for entry in agents {
+            let repo = &entry.normalized_repo_url;
+            let publisher = entry.publisher_namespace.as_str();
+            let owner = github_repository(repo)?.map(|(owner, _)| owner);
+            if sources
+                .insert(repo, (&entry.agent_source_id, publisher))
+                .is_some_and(|other| other != (&entry.agent_source_id, publisher))
+            {
+                return Err(invalid("catalog repository changed its package source"));
+            }
+            if repositories
+                .insert(&entry.agent_source_id, repo)
+                .is_some_and(|prior| prior != repo)
+            {
+                return Err(invalid(
+                    "publisher already uses this package source in another repository",
+                ));
+            }
+            let display = name_key(&entry.display_name);
+            if !crate::guard::valid_display_name(&entry.display_name) {
+                return Err(invalid("invalid catalog display_name"));
+            }
+            for scope in [(false, Some(publisher)), (true, owner)] {
+                let (is_owner, Some(identity)) = scope else {
+                    continue;
+                };
+                for name in [&entry.package_slug, &display] {
+                    if !name.is_empty()
+                        && names
+                            .insert((is_owner, identity, name.clone()), repo)
+                            .is_some_and(|prior| prior != repo)
+                    {
+                        return Err(invalid(format!(
+                            "publisher already uses agent name '{name}' in another repository"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve paths from one verified catalog snapshot. Repositories are indexed
+    /// by the signed source ID, never by an unqualified package name.
+    pub fn source_directories(&self) -> Result<BTreeMap<String, String>, PackageError> {
+        self.agents
+            .iter()
+            .map(|agent| {
+                let path = crate::identity::source_directory(
+                    &agent.agent_source_id,
+                    Some(&agent.normalized_repo_url),
+                )?;
+                Ok((agent.agent_source_id.clone(), path))
+            })
+            .collect()
     }
 
     /// A package reference identifies its source, which can have releases

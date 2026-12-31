@@ -28,6 +28,7 @@ use crate::{
     crypto::{PublisherPolicy, TrustStore, TrustVerification, verify_verified_file_signature},
     format_byte_size,
     guard::{bounded_read, open_regular_file},
+    identity::{AgentOrigin, github_repository, name_key, source_directory},
     invalid, is_large_archive,
     repo::{
         ConfigPaths, RepoConfig, ResolvedConfig, load_resolved_config, select_repositories,
@@ -203,6 +204,11 @@ pub struct InstallReport {
     pub signed: bool,
     pub trust_verified: bool,
     pub certified_namespace: bool,
+    pub origin: AgentOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_repo_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_anchor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,6 +264,11 @@ pub struct InstalledAgentRecord {
     pub signed: bool,
     pub trust_verified: bool,
     pub certified_namespace: bool,
+    pub origin: AgentOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_repo_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_anchor: Option<String>,
     pub source: String,
     pub install_path: String,
     pub installed_at: String,
@@ -706,6 +717,7 @@ pub fn search_repositories(
         )));
     }
 
+    Catalog::check_publishers(&combined_agents)?;
     Ok(SearchReport {
         catalog: catalog_displays.join(", "),
         repos: queried_repos,
@@ -818,18 +830,12 @@ fn cache_trust_file(cache_dir: &Path, name: &str, bytes: &[u8]) {
     }
 }
 
-/// Resolves trust materials following strict priority:
-/// 1. Explicit `--trust-dir` (or per-repo / global `trust_dir`)
-/// 2. System `/etc/aegyce-runtime/publishers/` (if readable)
-/// 3. Compiled-in `official_root.pem` + sibling `trust/` (local catalog) or
-///    remote `revocations.pem` & `policy.json` cached in `~/.config/agt/trust/`.
-///
-/// Network or cache NEVER replaces the compiled-in root CA certificate.
-fn resolve_trust_store_with_timeout(
+/// Explicit and system trust stores take precedence. Online installs refresh policy and
+/// revocations; offline local files can also use the signed release's public trust snapshot.
+fn resolve_trust_store(
     trust_dir: Option<&Path>,
     catalog: Option<&LoadedCatalog>,
-    require_revocation_and_policy: bool,
-    timeout_secs: u64,
+    refresh_timeout: Option<u64>,
 ) -> Result<TrustStore, PackageError> {
     if let Some(dir) = trust_dir {
         return TrustStore::from_dir(dir);
@@ -874,8 +880,8 @@ fn resolve_trust_store_with_timeout(
             .map(|b| parse_policy_json(&b))
             .transpose()?;
 
-        if revocations_pem.is_some() || policy.is_some() || !require_revocation_and_policy {
-            if require_revocation_and_policy && (revocations_pem.is_none() || policy.is_none()) {
+        if revocations_pem.is_some() || policy.is_some() {
+            if revocations_pem.is_none() || policy.is_none() {
                 return Err(invalid(format!(
                     "local catalog trust directory incomplete under {}",
                     dir.display()
@@ -889,80 +895,84 @@ fn resolve_trust_store_with_timeout(
         }
     }
 
-    // Remote fetch with safe local cache fallback (never touches anchors_pem).
-    let cache_dir = default_trust_cache_dir();
-
-    let revocations_pem = match fetch_https_bounded_with_timeout(
+    // An unavailable network must not erase an earlier revocation or replace an
+    // invalid cache with the bundled policy. Catalog downloads still need live or cached data.
+    let local = catalog.is_none();
+    let revocations_pem = trust_material(
+        "revocations.pem",
         DEFAULT_TRUST_REVOCATIONS_URL,
-        MAX_TRUST_BYTES,
-        timeout_secs,
-    )
-    .and_then(|bytes| {
-        validate_crl_pem(&bytes)?;
-        Ok(bytes)
-    }) {
-        Ok(bytes) => {
-            if let Some(ref dir) = cache_dir {
-                cache_trust_file(dir, "revocations.pem", &bytes);
-            }
-            Some(bytes)
-        }
-        Err(fetch_err) => {
-            let cached = cache_dir
-                .as_deref()
-                .and_then(|dir| {
-                    read_optional_regular(&dir.join("revocations.pem"), MAX_TRUST_BYTES)
-                        .ok()
-                        .flatten()
-                })
-                .filter(|bytes| validate_crl_pem(bytes).is_ok());
-            if cached.is_none() && require_revocation_and_policy {
-                return Err(invalid(format!(
-                    "failed to fetch revocations.pem and no valid cache exists: {fetch_err}"
-                )));
-            }
-            cached
-        }
-    };
-
-    let policy = match fetch_https_bounded_with_timeout(
+        refresh_timeout,
+        local.then_some(include_bytes!("official_revocations.pem").as_slice()),
+        |bytes| {
+            validate_crl_pem(bytes)?;
+            Ok(bytes.to_vec())
+        },
+    )?;
+    let policy = trust_material(
+        "policy.json",
         DEFAULT_TRUST_POLICY_URL,
-        MAX_TRUST_BYTES,
-        timeout_secs,
-    )
-    .and_then(|bytes| {
-        let parsed = parse_policy_json(&bytes)?;
-        Ok((bytes, parsed))
-    }) {
-        Ok((bytes, parsed)) => {
-            if let Some(ref dir) = cache_dir {
-                cache_trust_file(dir, "policy.json", &bytes);
-            }
-            Some(parsed)
-        }
-        Err(fetch_err) => {
-            let cached = cache_dir
-                .as_deref()
-                .and_then(|dir| {
-                    read_optional_regular(&dir.join("policy.json"), MAX_TRUST_BYTES)
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|bytes| parse_policy_json(&bytes).ok());
-            if cached.is_none() && require_revocation_and_policy {
-                return Err(invalid(format!(
-                    "failed to fetch policy.json and no valid cache exists: {fetch_err}"
-                )));
-            }
-            cached
-        }
-    };
-
+        refresh_timeout,
+        local.then_some(include_bytes!("official_policy.json").as_slice()),
+        parse_policy_json,
+    )?;
     Ok(TrustStore {
         anchors_pem,
-        revocations_pem,
-        policy,
+        revocations_pem: Some(revocations_pem),
+        policy: Some(policy),
     })
+}
+
+fn trust_material<T>(
+    name: &str,
+    url: &str,
+    refresh_timeout: Option<u64>,
+    bundled: Option<&[u8]>,
+    parse: impl Fn(&[u8]) -> Result<T, PackageError>,
+) -> Result<T, PackageError> {
+    let cache = default_trust_cache_dir();
+    if let Some(timeout) = refresh_timeout
+        && let Ok(bytes) = fetch_https_bounded_with_timeout(url, MAX_TRUST_BYTES, timeout)
+    {
+        let value = parse(&bytes)?;
+        if let Some(dir) = cache {
+            cache_trust_file(&dir, name, &bytes);
+        }
+        return Ok(value);
+    }
+    if let Some(dir) = cache
+        && let Some(bytes) = read_optional_regular(&dir.join(name), MAX_TRUST_BYTES)?
+    {
+        return parse(&bytes);
+    }
+    parse(bundled.ok_or_else(|| invalid(format!("failed to fetch {name} and no cache exists")))?)
+}
+
+/// Verify the CMS signature and publisher of a local file without loading a catalog.
+/// Unknown authorities can still sign developer packages. All other verification errors are final.
+pub fn local_publisher(
+    verified: &VerifiedArchiveFile,
+    trust_dir: Option<&Path>,
+    refresh_timeout: Option<u64>,
+) -> Result<TrustVerification, PackageError> {
+    let store = resolve_trust_store(trust_dir, None, None)?;
+    let result = match verify_verified_file_signature(verified, Some(&store)) {
+        Err(PackageError::UntrustedPublisher) if trust_dir.is_none() => {
+            return Ok(TrustVerification::default());
+        }
+        result => result?,
+    };
+    // Only a publisher certified after this tool shipped might need a policy download.
+    // Never replace an explicit policy or override a withdrawal in the local cache.
+    if let Some(timeout) = refresh_timeout
+        && !result.certified_namespace
+        && trust_dir.is_none()
+        && !Path::new(SYSTEM_TRUST_DIR).join("publishers.pem").is_file()
+        && !default_trust_cache_dir().is_some_and(|d| d.join("policy.json").exists())
+    {
+        let refreshed = resolve_trust_store(None, None, Some(timeout))?;
+        return verify_verified_file_signature(verified, Some(&refreshed));
+    }
+    Ok(result)
 }
 
 /// Installs an agent from configured repositories or a local `.agt` file.
@@ -1159,8 +1169,7 @@ fn install_from_marketplace(
         .as_deref()
         .or(repo_trust_dir.as_deref())
         .or(resolved.config.trust_dir.as_deref());
-    let trust_store =
-        resolve_trust_store_with_timeout(effective_trust_dir, Some(&loaded), true, timeout_secs)?;
+    let trust_store = resolve_trust_store(effective_trust_dir, Some(&loaded), Some(timeout_secs))?;
     let verification = verify_verified_file_signature(&verified, Some(&trust_store))?;
     if !verification.trust_verified || !verification.certified_namespace {
         return Err(invalid(format!(
@@ -1199,60 +1208,32 @@ fn install_from_local_file(
     let timeout_secs = resolved.config.timeout_secs;
 
     let verification = if verified.signed {
-        // Always verify detached CMS mathematical signature first.
-        verify_verified_file_signature(&verified, None)?;
-        let trust_check = if let Some(trust_dir) = effective_trust_dir {
-            TrustStore::from_dir(trust_dir)
-                .and_then(|store| verify_verified_file_signature(&verified, Some(&store)))
-        } else {
-            resolve_trust_store_with_timeout(None, None, false, timeout_secs)
-                .and_then(|store| verify_verified_file_signature(&verified, Some(&store)))
-        };
-        match trust_check {
-            Ok(outcome) if outcome.trust_verified && outcome.certified_namespace => outcome,
-            Ok(outcome) => {
-                if !options.allow_unsigned {
-                    return Err(uncertified_local_hint(
-                        &verified.descriptor.agent_id,
-                        &format!(
-                            "publisher namespace '{}' is not certified",
-                            verified.manifest.source.namespace
-                        ),
-                        target_bin.is_some(),
-                    ));
-                }
-                outcome
+        match local_publisher(&verified, effective_trust_dir, Some(timeout_secs)) {
+            Err(PackageError::UntrustedPublisher) if options.allow_unsigned => {
+                TrustVerification::default()
             }
-            Err(err) if is_revocation_error(&err) => return Err(err),
-            Err(err) if options.trust_dir.is_some() && !options.allow_unsigned => return Err(err),
-            Err(_) => {
-                if !options.allow_unsigned {
-                    return Err(uncertified_local_hint(
-                        &verified.descriptor.agent_id,
-                        "package signature is not trusted by official publisher roots",
-                        target_bin.is_some(),
-                    ));
-                }
-                TrustVerification {
-                    trust_verified: false,
-                    certified_namespace: false,
-                }
-            }
+            result => result?,
         }
     } else {
-        // Unsigned local developer .agt package
-        if !options.allow_unsigned {
-            return Err(uncertified_local_hint(
-                &verified.descriptor.agent_id,
-                "package is unsigned",
-                target_bin.is_some(),
-            ));
-        }
-        TrustVerification {
-            trust_verified: false,
-            certified_namespace: false,
-        }
+        TrustVerification::default()
     };
+    if !verification.certified_namespace && !options.allow_unsigned {
+        let reason = if !verified.signed {
+            "package is unsigned"
+        } else if !verification.trust_verified {
+            "package signature is not trusted by official publisher roots"
+        } else {
+            return Err(invalid(format!(
+                "publisher namespace '{}' is not certified by the current policy. Check for an updated policy from your trusted publisher with --trust-dir",
+                verified.manifest.source.namespace
+            )));
+        };
+        return Err(uncertified_local_hint(
+            &verified.descriptor.agent_id,
+            reason,
+            target_bin.is_some(),
+        ));
+    }
 
     finish_install(
         options,
@@ -1295,16 +1276,122 @@ fn uncertified_local_hint(agent_id: &str, reason: &str, aegyce_target: bool) -> 
     }
 }
 
-fn is_revocation_error(err: &PackageError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("revoked")
+// A signed source ID is stable across reissues and independent of the downloaded filename.
+// Only a verified official chain can select a repository from this release snapshot.
+fn release_repository(source: &str) -> Result<Option<String>, PackageError> {
+    let sources: std::collections::BTreeMap<String, String> =
+        crate::parse_json(include_bytes!("official_sources.json"))?;
+    Ok(sources.get(source).cloned())
 }
 
-// '@' is outside the package slug alphabet. A local archive can never
-// replace a repository install merely by choosing the same agent_id.
-fn agent_root(base: &Path, id: &str, uid: Option<&str>) -> PathBuf {
-    let name = uid.map_or_else(|| id.to_owned(), |uid| format!("@{uid}"));
-    base.join("agents").join(name)
+// Resolve an installation directory only from the verified source coordinates.
+fn source_root(
+    base: &Path,
+    source: &str,
+    uid: Option<&str>,
+    repository: Option<&str>,
+) -> Result<PathBuf, PackageError> {
+    if uid
+        != repository
+            .map(|url| crate::digest(url.as_bytes())[..16].to_string())
+            .as_deref()
+    {
+        return Err(invalid("repository identity does not match agent_uid"));
+    }
+    let relative = format!("agents/{}", source_directory(source, repository)?);
+    crate::archive::ensure_no_symlink_components(base, &relative)?;
+    Ok(base.join(relative))
+}
+
+// Serialize only the registry transaction. Downloads and signature checks run independently.
+fn lock_registry(base: &Path) -> Result<File, PackageError> {
+    fs::create_dir_all(base)?;
+    let dir = File::open(base)?;
+    #[cfg(unix)]
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive).map_err(io::Error::from)?;
+    Ok(dir)
+}
+
+fn check_replacement(
+    registry: &LocalRegistry,
+    report: &mut InstallReport,
+) -> Result<(), PackageError> {
+    let repo = report.normalized_repo_url.as_deref();
+    let owner = repo
+        .map(github_repository)
+        .transpose()?
+        .flatten()
+        .map(|pair| pair.0);
+    let mut prior = None;
+    let display = name_key(&report.display_name);
+    for row in &registry.agents {
+        if row.agent_source_id == report.agent_source_id {
+            if row.publisher_namespace != report.publisher_namespace
+                || row.agent_id != report.agent_id
+                || row
+                    .normalized_repo_url
+                    .as_deref()
+                    .zip(repo)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(invalid(
+                    "package source is already bound to a different repository or publisher",
+                ));
+            }
+            if row.trust_anchor.is_some() && row.trust_anchor != report.trust_anchor
+                || row.certified_namespace && !report.certified_namespace
+                || row.signed && !report.signed
+            {
+                return Err(invalid(
+                    "update does not match the installed publisher authority",
+                ));
+            }
+            let next = parse_version(&report.version)?;
+            let current = parse_version(&row.version)?;
+            if next < current {
+                return Err(invalid("update would downgrade the installed package"));
+            }
+            if current == next && row.sha256 != report.sha256 && !report.trust_verified {
+                return Err(invalid(
+                    "same-version updates require a verified publisher signature",
+                ));
+            }
+            prior = Some(row);
+            continue;
+        }
+        if report.agent_uid.is_some() && row.agent_uid == report.agent_uid {
+            return Err(invalid("repository changed its package source"));
+        }
+        let other = row
+            .normalized_repo_url
+            .as_deref()
+            .map(github_repository)
+            .transpose()?
+            .flatten();
+        if row.publisher_namespace == report.publisher_namespace
+            || owner.is_some() && owner == other.map(|pair| pair.0)
+        {
+            let used = name_key(&row.display_name);
+            if [&row.agent_id, &used]
+                .iter()
+                .any(|id| **id == report.agent_id || **id == display)
+            {
+                return Err(invalid(
+                    "publisher already uses this agent name in another repository",
+                ));
+            }
+        }
+    }
+    // A verified local file for a known source keeps its established repository.
+    if repo.is_none()
+        && let Some(row) = prior
+    {
+        report.agent_uid.clone_from(&row.agent_uid);
+        report
+            .normalized_repo_url
+            .clone_from(&row.normalized_repo_url);
+    }
+    Ok(())
 }
 
 fn finish_install(
@@ -1318,6 +1405,13 @@ fn finish_install(
 ) -> Result<InstallOutcome, PackageError> {
     let pb = &verified.descriptor;
     let local_file = entry.is_none();
+    let origin = verification.origin(&pb.source_namespace)?;
+    let source = &verified.manifest.agent_source_id;
+    let repository = match entry {
+        Some(agent) => Some(agent.normalized_repo_url.clone()),
+        None if origin != AgentOrigin::Uncertified => release_repository(source)?,
+        None => None,
+    };
     let mut report = InstallReport {
         installed: !options.dry_run,
         dry_run: options.dry_run,
@@ -1334,7 +1428,9 @@ fn finish_install(
         }
         .to_owned(),
         repo: repo_id,
-        agent_uid: entry.map(|e| e.agent_uid.clone()),
+        agent_uid: repository
+            .as_ref()
+            .map(|url| crate::digest(url.as_bytes())[..16].to_owned()),
         agent_source_id: verified.manifest.agent_source_id.clone(),
         agent_id: pb.agent_id.clone(),
         display_name: pb.name.clone(),
@@ -1352,6 +1448,11 @@ fn finish_install(
         signed: verified.signed,
         trust_verified: verification.trust_verified,
         certified_namespace: verification.certified_namespace,
+        origin,
+        normalized_repo_url: repository,
+        trust_anchor: verification
+            .trust_anchor
+            .map(|id| format!("{:x}", sha2::digest::Output::<Sha256>::from(id))),
         install_path: None,
         aegyce_bin: target_bin.map(|bin| bin.display().to_string()),
         handoff_command: None,
@@ -1398,11 +1499,7 @@ fn finish_install(
     }
 
     let local_dir = resolve_local_dir(options.dir.as_deref())?;
-    let root = agent_root(&local_dir, &pb.agent_id, report.agent_uid.as_deref());
-    report.install_path = Some(root.join(&pb.agent_version).display().to_string());
-    if !options.dry_run {
-        install_into_local_dir(&local_dir, &root, verified, archive_path, &report)?;
-    }
+    install_into_local_dir(&local_dir, verified, archive_path, &mut report)?;
     Ok(InstallOutcome::Report(report))
 }
 
@@ -1461,63 +1558,59 @@ fn handoff_to_aegyce_install(
 
 fn install_into_local_dir(
     base_dir: &Path,
-    agent_root: &Path,
     verified: &VerifiedArchiveFile,
     archive_path: &Path,
-    report: &InstallReport,
+    report: &mut InstallReport,
 ) -> Result<(), PackageError> {
     let pb = &verified.descriptor;
-    if !valid_agent_id(&pb.agent_id) {
-        return Err(invalid(format!("unsafe agent_id '{}'", pb.agent_id)));
-    }
-    parse_version(&pb.agent_version)?;
-
+    let _lock = (!report.dry_run)
+        .then(|| lock_registry(base_dir))
+        .transpose()?;
     let mut registry = load_local_registry(base_dir)?;
-    fs::create_dir_all(agent_root)?;
-
-    let staging = tempfile::Builder::new()
-        .prefix(".staging-")
-        .tempdir_in(agent_root)?;
-    let unpacked = Archive::unpack_file_to(archive_path, staging.path())?;
-    if unpacked.sha256 != verified.sha256 {
-        return Err(invalid("archive changed during local installation"));
+    check_replacement(&registry, report)?;
+    let root = source_root(
+        base_dir,
+        &report.agent_source_id,
+        report.agent_uid.as_deref(),
+        report.normalized_repo_url.as_deref(),
+    )?;
+    let release = format!(
+        "{}/{}",
+        report.version.replace(['.', '+'], "-"),
+        report.sha256
+    );
+    crate::archive::ensure_no_symlink_components(&root, &release)?;
+    let version_dir = root.join(&release);
+    report.install_path = Some(version_dir.display().to_string());
+    if report.dry_run {
+        return Ok(());
     }
 
-    let version_dir = agent_root.join(&pb.agent_version);
-    let staged_path = staging.keep();
-
-    let replace_result = if version_dir.exists() {
-        let backup_parent = tempfile::Builder::new()
-            .prefix(".backup-")
-            .tempdir_in(agent_root)?;
-        let backup_slot = backup_parent.path().join("prev");
-        fs::rename(&version_dir, &backup_slot)?;
-        match fs::rename(&staged_path, &version_dir) {
-            Ok(()) => {
-                drop(backup_parent);
-                Ok(())
-            }
-            Err(err) => {
-                let _ = fs::rename(&backup_slot, &version_dir);
-                let _ = fs::remove_dir_all(&staged_path);
-                Err(err)
-            }
+    // Never replace a live tree. A single atomic registry write selects the new
+    // immutable location for subsequent users, including same-version reissues.
+    if version_dir.try_exists()? {
+        if crate::guard::scan_tree_streaming(&version_dir)?.manifest_entries()
+            != verified.manifest.entries
+        {
+            return Err(invalid(
+                "installed contents differ from the signed manifest",
+            ));
         }
     } else {
-        match fs::rename(&staged_path, &version_dir) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staged_path);
-                Err(err)
-            }
+        let parent = version_dir.parent().ok_or(PackageError::Invalid)?;
+        fs::create_dir_all(parent)?;
+        let staging = tempfile::Builder::new()
+            .prefix("staging-")
+            .tempdir_in(parent)?;
+        let unpacked = Archive::unpack_file_to(archive_path, staging.path())?;
+        if unpacked.sha256 != verified.sha256 {
+            return Err(invalid("archive changed during local installation"));
         }
-    };
-    replace_result?;
-
-    registry.agents.retain(|a| match &report.agent_uid {
-        Some(uid) => a.agent_uid.as_ref() != Some(uid),
-        None => a.agent_uid.is_some() || a.agent_id != pb.agent_id,
-    });
+        fs::rename(staging.path(), &version_dir)?;
+    }
+    registry
+        .agents
+        .retain(|a| a.agent_source_id != report.agent_source_id);
     registry.agents.push(InstalledAgentRecord {
         agent_uid: report.agent_uid.clone(),
         agent_id: pb.agent_id.clone(),
@@ -1534,6 +1627,9 @@ fn install_into_local_dir(
         signed: report.signed,
         trust_verified: report.trust_verified,
         certified_namespace: report.certified_namespace,
+        origin: report.origin,
+        normalized_repo_url: report.normalized_repo_url.clone(),
+        trust_anchor: report.trust_anchor.clone(),
         source: report.source.clone(),
         install_path: version_dir.display().to_string(),
         installed_at: current_utc_timestamp(),
@@ -1614,9 +1710,12 @@ pub fn remove_agent(
     }
 
     let local_dir = resolve_local_dir(dir)?;
+    let _lock = lock_registry(&local_dir)?;
     let mut registry = load_local_registry(&local_dir)?;
     let mut matching = registry.agents.iter().enumerate().filter(|(_, row)| {
-        if is_uid(agent_id) && row.agent_uid.is_some() {
+        if crate::spec::is_sha256_hex(agent_id) {
+            row.agent_source_id == agent_id
+        } else if is_uid(agent_id) && row.agent_uid.is_some() {
             row.agent_uid.as_deref() == Some(agent_id)
         } else {
             row.agent_id == agent_id
@@ -1630,33 +1729,24 @@ pub fn remove_agent(
     };
     if matching.next().is_some() {
         return Err(invalid(format!(
-            "ambiguous package_slug '{agent_id}'. Use an agent_uid from agt list"
+            "ambiguous package_slug '{agent_id}'. Use a repository UID or source ID from agt list"
         )));
     }
     let record = registry.agents.remove(index);
-    if !valid_agent_id(&record.agent_id) || record.agent_uid.as_deref().is_some_and(|s| !is_uid(s))
-    {
+    if !valid_agent_id(&record.agent_id) {
         return Err(invalid("invalid agent identity in registry"));
     }
-    let agent_dir = agent_root(&local_dir, &record.agent_id, record.agent_uid.as_deref());
-    let dir_exists = match fs::symlink_metadata(&agent_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(invalid(format!(
-                    "refusing to remove symlinked agent directory: {}",
-                    agent_dir.display()
-                )));
-            }
-            true
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.into()),
-    };
-
-    if dir_exists {
-        fs::remove_dir_all(&agent_dir)?;
-    }
+    let root = source_root(
+        &local_dir,
+        &record.agent_source_id,
+        record.agent_uid.as_deref(),
+        record.normalized_repo_url.as_deref(),
+    )?;
+    // Keep the active contents available if the registry update fails.
     save_local_registry(&local_dir, &registry)?;
+    if root.try_exists()? {
+        fs::remove_dir_all(&root)?;
+    }
 
     Ok(RemoveReport {
         removed: true,

@@ -48,9 +48,11 @@ Every `.agt` source tree is organized into explicit, whitelisted sections:
 - **Identifiers (`source.namespace`, `source.name`, skill IDs, tool IDs, knowledge IDs, MCP server IDs)**: Lowercase ASCII letters, digits, and hyphens (`[a-z0-9-]`, `1..=96` bytes). The namespace `system` is reserved.
 - **`agent_id`**: Lowercase ASCII letters, digits, `-`, `.`, `_` (`1..=96` bytes, no leading/trailing `.` or `..`). Defaults to `source.name` if omitted.
 
+`agt init` records the publisher at creation time. Without `--namespace`, `Desk-07.lab.example` becomes `desk-07`. Reserved hostnames `aegyce` and `system` receive a `local-` prefix. If the short hostname cannot form a valid identifier, supply a namespace explicitly. `agt pack` reads the stored `[source]`. The source ID binds the namespace, package name and architecture. Enter the display name alone. The interface adds the publisher suffix.
+
 ## 4. `agent.toml` Schema
 
-Marketplace submissions from developers must set `kind = "domain"`. The two built-in agents have reserved values. Aesy uses `general` and Aeco uses `collaboration`.
+Marketplace submissions from developers must set `kind = "domain"`. Only Aesy and Aeco have reserved roles, `general` and `collaboration` respectively. AppCompat is a built-in native domain expert.
 
 ```toml
 schema_version = "aegyce-agent/1"

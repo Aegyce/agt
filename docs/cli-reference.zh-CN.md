@@ -95,18 +95,39 @@ agt install <SPEC> \
 | `--repo <ID>` | 否 | 全部启用源 | 仅查询指定的已启用软件源ID，否则按 `(priority, id)` 升序依次查询与回退。 |
 | `--trust-dir <DIR>` | 否 | 自动解析 | 显式信任目录（包含 `publishers.pem` 及可选 `revocations.pem`、`policy.json`），优先级高于单源 `trust_dir`、全局 `trust_dir`、`/etc/aegyce-runtime/publishers/` 与编译内置官方根证书。 |
 | `--target <TARGET>` | 否 | 配置文件 `default_target`（默认 `auto`） | `auto` 自动检测本机Aegyce OS运行时（`AEGYCE_CLI_BIN` 或 `/run/aegyce-runtime-access-portal/login.sock` 与 `/usr/bin/aegyce`），检测到则移交 `aegyce agent install <abs.agt>`，否则安装至本地托管目录；`aegyce` 强制移交运行时；`local` 强制本地独立安装。 |
-| `--dir <DIR>` | 否 | `~/.local/share/agt` | 独立安装根目录。市场包保存到`agents/@<agent_uid>/<version>/`，本地文件保存到`agents/<agent_id>/<version>/`。安装记录写入`registry.json`。 |
+| `--dir <DIR>` | 否 | `~/.local/share/agt` | 独立安装根目录。`registry.json`记录当前版本和内容路径。 |
 | `--allow-unsigned` | 否 | `false` | 允许在通过全部归档完整性与安全守卫校验后试装未签名或未认证的**本地** `.agt` 开发包。在 `aegyce` 模式下会自动向 `aegyce agent install` 透传 `--allow-unsigned`，并须由本机控制台管理员输入密码确认（严禁SSH远程批准）。远程源安装与已吊销证书永不放行。 |
 | `--dry-run` | 否 | `false` | 执行解析、下载、SHA-256核验与信任链校验，但不写入磁盘也不调用 `aegyce`。 |
 | `--json` | 否 | `false` | 输出结构化JSON（适用于本地模式或 `--dry-run`）。 |
 
 远程软件源安装始终强制仅允许无凭据HTTPS、严格限制元数据下载大小（目录与信任文件`<= 2 MiB`），归档采用流式下载且不设人为硬体积上限，同时核对精确SHA-256，并离线验证完整RFC 5280证书链、CRL吊销列表、`revoked_keys`与`certified`命名空间策略；网络拉取永远不会替换编译内置根证书，且严格禁止任何远程未签名包。当归档体积大于`0.5 GiB`（`512 MiB` / `536,870,912`字节）时，`agt install`、`agt verify`与`agt inspect`会显式提示超大型包风险、精确体积及声明的`large_package_reason`说明。
 
+### 安装已下载的文件
+
+从认证仓库的Release页面下载签名包。可以先用`agt verify`查看发布者和认证结果，再直接安装。
+
+```bash
+agt verify ./app-compat-1.0.agt --json
+agt install ./app-compat-1.0.agt
+```
+
+安装会重新验签。文件改名或复制到另一台机器后，发布者和来源ID仍取自包内清单。已登记的来源沿用源码仓库的UID和目录。无需解包，也无需加`--allow-unsigned`。
+
+`agt verify`可离线工作。直接安装文件时优先使用本机已有的认证策略和吊销列表，缺少缓存时使用随工具发布的公开资料。签名有效但随附策略尚未收录发布者时，独立版会尝试联网刷新。从在线目录安装时也会刷新验签资料。离线结果只反映本机已知的认证和吊销状态。可通过`--trust-dir`指定从可信渠道取得的新资料。Aegyce OS使用系统管理的信任目录。
+
+### 发布者与更新
+
+`AppCompat @aegyce`中的后缀表示包内发布者。原生表示通过官方验签和认证的Aegyce智能体，第三方认证表示完成认证的其他发布者。其余包标为未认证。自定义信任根可以验证私有包，不能授予官方身份。
+
+独立安装按来源隔离。AppCompat的路径形如`agents/github/aegyce/agent-app-compat/1-0/<归档摘要>/`。无仓库记录的本地包使用`agents/local/<来源ID>/1-0/<归档摘要>/`。不同发布者可以使用相同名称。同一发布者不能在多个仓库重复使用包标识或显示名。
+
+明确安装同一来源的更高版本或同一版本的新内容时，系统先核验发布者、签名和来源。同版更新必须通过信任校验。新任务使用新内容，在途任务沿用原内容。更新失败时原安装保持可用。
+
 ---
 
 ## `agt search`
 
-`agent_uid`取规范化源码仓库地址的SHA-256摘要前16位小写十六进制字符。目录中的`package_slug`对应包内的`agent_id`。不同仓库可以同名。名称唯一时也可以按名称安装，遇到同名条目时，按提示选择仓库UID。形如16位小写十六进制数的参数按UID解析。
+`agent_uid`取规范化源码仓库地址的SHA-256摘要前16位小写十六进制字符。目录中的`package_slug`对应包内的`agent_id`。不同发布者的智能体可以同名。名称唯一时也可以按名称安装，遇到同名条目时，按提示选择仓库UID。形如16位小写十六进制数的参数按UID解析。
 
 使用发布镜像时，`source_repository`决定仓库身份，`repository`指向发布资产。安装时还会核对归档的发布者命名空间、`agent_source_id`、版本和包名。
 
@@ -143,7 +164,7 @@ agt list [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 ## `agt remove`
 
-用`agt list`确认UID，再移除对应的独立安装目录和`registry.json`中的记录。在 Aegyce OS 运行时模式下会拒绝直接修改系统托管的 Agent，并提示通过 `aegyce`（`/agents`）管理以维护系统不可变与审计边界。
+用`agt list`确认UID或来源ID，再移除对应的独立安装目录和`registry.json`中的记录。在 Aegyce OS 运行时模式下会拒绝直接修改系统托管的 Agent，并提示通过 `aegyce`（`/agents`）管理以维护系统不可变与审计边界。
 
 ```bash
 agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
@@ -151,7 +172,7 @@ agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 | 参数 / 选项 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `<AGENT_ID>` | 是 | — | 已安装的仓库UID或可唯一定位的包名。 |
+| `<AGENT_ID>` | 是 | — | 仓库UID、本地包的完整来源ID或可唯一定位的包名。 |
 | `--target <TARGET>` | 否 | `auto` | `auto`、`aegyce` 或 `local`。 |
 | `--dir <DIR>` | 否 | `~/.local/share/agt` | 本地独立托管目录覆盖路径。 |
 | `--json` | 否 | `false` | 输出结构化 JSON。 |
@@ -163,7 +184,7 @@ agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
 初始化一个符合 `.agt` 规范、可直接执行 `agt pack` 的干净源码目录。
 
 ```bash
-agt init <DIR> --name <SLUG> --namespace <NS> \
+agt init <DIR> --name <SLUG> [--namespace <NS>] \
   [--display-name <NAME>] \
   [--kind general|collaboration|domain] \
   [--python 3.11|3.12|3.13|3.14]
@@ -173,7 +194,7 @@ agt init <DIR> --name <SLUG> --namespace <NS> \
 | --- | --- | --- | --- |
 | `<DIR>` | 是 | — | 目标目录（不存在时自动创建；若已存在则必须为空目录且不能是符号链接）。 |
 | `--name <SLUG>` | 是 | — | 小写连字符格式的能力包名称（`[a-z0-9-]`）。 |
-| `--namespace <NS>` | 是 | — | 小写连字符格式的发布者命名空间（`system` 保留禁用）。 |
+| `--namespace <NS>` | 否 | 当前短主机名 | 小写字母、数字和连字符。显式指定时使用该值，`system`为保留名。 |
 | `--display-name <NAME>` | 否 | `--name` 转标题格式 | 写入 `agent.toml` 与模板文件的可读显示名称。 |
 | `--kind <KIND>` | 否 | `domain` | 开发者上架时保留默认的`domain`。官方内置的Aesy和Aeco分别使用`general`和`collaboration`。 |
 | `--python <MINOR>` | 否 | `3.12` | 受控 Python 次版本号（`3.11`、`3.12`、`3.13` 或 `3.14`）。 |

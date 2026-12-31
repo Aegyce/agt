@@ -104,10 +104,23 @@ fn read_trust_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, PackageErr
 }
 
 /// Outcome of verifying a signed `.agt` archive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrustVerification {
     pub trust_verified: bool,
     pub certified_namespace: bool,
+    /// Actual authority that anchored this signature, independent of the store path.
+    pub trust_anchor: Option<[u8; 32]>,
+}
+impl TrustVerification {
+    /// A locally configured trust root cannot certify an Aegyce native agent.
+    pub fn origin(self, namespace: &str) -> Result<crate::identity::AgentOrigin, PackageError> {
+        let official = parse_single_cert_der(crate::install::OFFICIAL_ROOT_PEM)?;
+        let certified =
+            self.certified_namespace && self.trust_anchor == Some(Sha256::digest(official).into());
+        Ok(crate::identity::AgentOrigin::from_publisher(
+            namespace, certified,
+        ))
+    }
 }
 
 /// Parses a single PEM or DER X.509 certificate into strict DER bytes.
@@ -388,10 +401,7 @@ fn verify_detached_signature_at(
     verify_cms_signature(signature, canonical, &signer)?;
 
     let Some(trust) = trust else {
-        return Ok(TrustVerification {
-            trust_verified: false,
-            certified_namespace: false,
-        });
+        return Ok(TrustVerification::default());
     };
 
     if let Some(policy) = &trust.policy {
@@ -423,7 +433,7 @@ fn verify_detached_signature_at(
         intermediates.push(parse_certificate(der)?);
     }
 
-    verify_chain(
+    let anchor = verify_chain(
         &signer,
         &intermediates,
         &anchors,
@@ -444,6 +454,7 @@ fn verify_detached_signature_at(
     Ok(TrustVerification {
         trust_verified: true,
         certified_namespace,
+        trust_anchor: Some(Sha256::digest(anchor).into()),
     })
 }
 
@@ -567,10 +578,10 @@ fn verify_chain<'a>(
     crls: Option<&[CertificateRevocationList<'a>]>,
     policy: Option<&PublisherPolicy>,
     now: ASN1Time,
-) -> Result<(), PackageError> {
+) -> Result<&'a [u8], PackageError> {
     let mut visited = BTreeSet::new();
     visited.insert(leaf.as_raw().to_vec());
-    if verify_chain_step(
+    verify_chain_step(
         leaf,
         intermediates,
         anchors,
@@ -579,13 +590,8 @@ fn verify_chain<'a>(
         now,
         0,
         &mut visited,
-    )? {
-        Ok(())
-    } else {
-        Err(invalid(
-            "unable to build a verified certificate chain to any trusted publisher CA",
-        ))
-    }
+    )?
+    .ok_or(PackageError::UntrustedPublisher)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -598,9 +604,9 @@ fn verify_chain_step<'a>(
     now: ASN1Time,
     intermediates_below: usize,
     visited: &mut BTreeSet<Vec<u8>>,
-) -> Result<bool, PackageError> {
+) -> Result<Option<&'a [u8]>, PackageError> {
     if intermediates_below >= MAX_CHAIN_DEPTH {
-        return Ok(false);
+        return Ok(None);
     }
     let mut last_error: Option<PackageError> = None;
 
@@ -609,7 +615,7 @@ fn verify_chain_step<'a>(
             continue;
         }
         match verify_issuer_link(child, anchor, true, intermediates_below, crls, policy, now) {
-            Ok(()) => return Ok(true),
+            Ok(()) => return Ok(Some(anchor.as_raw())),
             Err(err) => last_error = Some(err),
         }
     }
@@ -636,8 +642,8 @@ fn verify_chain_step<'a>(
                     visited,
                 )?;
                 visited.remove(&raw);
-                if reached {
-                    return Ok(true);
+                if reached.is_some() {
+                    return Ok(reached);
                 }
             }
             Err(err) => last_error = Some(err),
@@ -647,7 +653,7 @@ fn verify_chain_step<'a>(
     if let Some(err) = last_error {
         return Err(err);
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn verify_issuer_link(

@@ -900,7 +900,10 @@ fn prepare_empty_target_dir(root: &Path) -> Result<(), PackageError> {
     Ok(())
 }
 
-fn ensure_no_symlink_components(root: &Path, relative: &str) -> Result<(), PackageError> {
+pub(crate) fn ensure_no_symlink_components(
+    root: &Path,
+    relative: &str,
+) -> Result<(), PackageError> {
     let mut current = root.to_path_buf();
     for segment in relative.split('/') {
         current.push(segment);

@@ -10,6 +10,7 @@ pub mod catalog;
 #[cfg(feature = "cli")]
 pub mod crypto;
 pub mod guard;
+pub mod identity;
 pub mod init;
 #[cfg(feature = "cli")]
 pub mod install;
@@ -57,6 +58,8 @@ pub enum PackageError {
     Format(String),
     #[error("invalid Agent package")]
     Invalid,
+    #[error("unable to build a verified certificate chain to any trusted publisher CA")]
+    UntrustedPublisher,
     #[error("immutable Agent version conflict")]
     Conflict,
     #[error("Agent package I/O error: {0}")]

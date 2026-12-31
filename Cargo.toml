@@ -29,6 +29,7 @@ cli = [
     "dep:ureq",
     "dep:x509-parser",
     "dep:zeroize",
+    "rustix/system",
 ]
 
 [dependencies]

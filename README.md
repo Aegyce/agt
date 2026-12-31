@@ -26,6 +26,14 @@ tar -xzf agt-linux-x86_64-1.0.tar.gz
 ./agt-linux-x86_64-1.0/agt --version
 ```
 
+**Linux (`aarch64`)**
+
+```bash
+sha256sum -c agt-linux-aarch64-1.0.tar.gz.sha256
+tar -xzf agt-linux-aarch64-1.0.tar.gz
+./agt-linux-aarch64-1.0/agt --version
+```
+
 **macOS (`aarch64`)**
 
 ```bash
@@ -71,17 +79,22 @@ agt search codecraft @aegyce --repo official
 # 5. Verify and install an official agent (auto-detects Aegyce OS runtime or installs to ~/.local/share/agt)
 agt install 7c3067675264786c
 
-# 6. Trial-install a local unsigned developer .agt package
+# 6. Install a signed release you downloaded from a certified repository
+agt install ./app-compat-1.0.agt
+
+# 7. Trial-install a local unsigned developer .agt package
 #    (runs full ZIP, agent.toml, descriptor.pb, and security guardrails;
 #     on Aegyce OS, forwards --allow-unsigned and requires local console admin confirmation)
 agt install ./my-agent.agt --allow-unsigned
 
-# 7. List installed agents and remove a locally managed standalone agent
+# 8. List installed agents and remove a locally managed standalone agent
 agt list
 agt remove 7c3067675264786c --target local
 ```
 
 ### Author, Sign & Verify `.agt` Packages
+
+For a local project, omit `--namespace acme` to use this computer’s short hostname. `agt init` records it in `agent.toml`. Set your publisher namespace before publishing. Copying the project or installing its archive preserves the recorded publisher.
 
 ```bash
 # 1. Scaffold a new .agt agent package

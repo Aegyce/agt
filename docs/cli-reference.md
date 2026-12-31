@@ -95,18 +95,39 @@ agt install <SPEC> \
 | `--repo <ID>` | No | All enabled repos | Query only the named enabled repository ID instead of all enabled repositories in `(priority, id)` order. |
 | `--trust-dir <DIR>` | No | Auto-resolved | Explicit trust directory (`publishers.pem`, optional `revocations.pem` and `policy.json`). Overrides per-repo `trust_dir`, global `trust_dir`, `/etc/aegyce-runtime/publishers/`, and the compiled-in official root CA. |
 | `--target <TARGET>` | No | Config `default_target` (`auto`) | `auto` detects an active Aegyce OS runtime (`AEGYCE_CLI_BIN` or `/run/aegyce-runtime-access-portal/login.sock` + `/usr/bin/aegyce`) and delegates to `aegyce agent install <abs.agt>`, otherwise installs into the local managed directory. `aegyce` forces runtime handoff; `local` forces standalone local installation. |
-| `--dir <DIR>` | No | `~/.local/share/agt` | Standalone root. Repository installations use `agents/@<agent_uid>/<version>/` and local files use `agents/<agent_id>/<version>/`. Both are recorded in `registry.json`. |
+| `--dir <DIR>` | No | `~/.local/share/agt` | Standalone root. `registry.json` records the active version and content path. |
 | `--allow-unsigned` | No | `false` | Permit trial-installing unsigned or uncertified **local** `.agt` files after full archive integrity and security guardrail checks. In `aegyce` target mode, forwards `--allow-unsigned` to `aegyce agent install` where a local console administrator must confirm via password (SSH sessions are rejected). Remote/repository installs and revoked certificates are NEVER bypassed. |
 | `--dry-run` | No | `false` | Resolve, download, and verify integrity and trust without modifying disk or invoking `aegyce`. |
 | `--json` | No | `false` | Emit structured JSON output (in local mode or `--dry-run`). |
 
 Remote/repository installs ALWAYS enforce credential-free HTTPS, bounded metadata transfer sizes (`<= 2 MiB` for catalog/trust files), streaming archive downloads with no artificial hard `.agt` size cap, exact SHA-256 verification against `catalog.json`, and full offline RFC 5280 certificate chain, CRL, `revoked_keys`, and `certified` namespace verification. Network fetches never replace the compiled-in root CA certificate, and unsigned remote packages are strictly forbidden. When an archive exceeds `0.5 GiB` (`512 MiB` / `536,870,912` bytes), `agt install`, `agt verify`, and `agt inspect` display a `Large package risk (>0.5 GiB)` warning along with the exact size and any declared `large_package_reason`.
 
+### Install a downloaded file
+
+Download the signed archive from the certified repository's release page. To check the publisher before installation, run `agt verify` first.
+
+```bash
+agt verify ./app-compat-1.0.agt --json
+agt install ./app-compat-1.0.agt
+```
+
+Installation checks the signature again. Renaming the file or copying it to a different machine preserves the manifest's publisher and source ID. Registered sources retain the source repository's UID and directory. No extraction or `--allow-unsigned` flag is needed.
+
+`agt verify` works offline. File installation uses the local trust policy and revocation list, falling back to the public snapshot shipped with the tool when no cache is present. If that snapshot lacks the publisher of a valid signature, the installer attempts a policy refresh. Online catalog installation refreshes the public trust data. Offline checks can only reflect locally known certifications and revocations. Use `--trust-dir` for newer materials obtained through a trusted channel. Aegyce OS uses the system trust directory.
+
+### Publishers and updates
+
+The suffix in `AppCompat @aegyce` identifies the publisher declared in the archive. Native agents come from Aegyce and pass official verification and certification. Other certified publishers receive the certified third-party label. All remaining packages are uncertified. A custom root can verify private packages without conferring official status.
+
+Standalone installs use separate source directories. For example, AppCompat uses `agents/github/aegyce/agent-app-compat/1-0/<archive-digest>/`. A local package with no registered repository uses `agents/local/<source-id>/1-0/<archive-digest>/`. Different publishers can use the same name. A publisher may only use a given slug or display name in one repository.
+
+When you explicitly install a newer version or a reissue of the same version, the installer checks the publisher, signature and source. Same-version replacements require a trusted signature. New tasks use the new content. Running tasks keep their original content. A failed update leaves the current installation usable.
+
 ---
 
 ## `agt search`
 
-The first 16 lowercase hex digits of the SHA-256 digest of the normalized source repository URL form the `agent_uid`. The catalog's `package_slug` corresponds to the archive's `agent_id`. You can install by slug when it identifies one repository. If several repositories share a slug, choose one of the UIDs shown. A 16-digit lowercase hexadecimal selector always denotes a UID.
+The first 16 lowercase hex digits of the SHA-256 digest of the normalized source repository URL form the `agent_uid`. The catalog's `package_slug` corresponds to the archive's `agent_id`. You can install by slug when it identifies one repository. If several publishers share a slug, choose the UID for the intended repository. A 16-digit lowercase hexadecimal selector always denotes a UID.
 
 For a mirrored release, `source_repository` determines identity and `repository` locates the release asset. Installation also checks the archive's publisher namespace, `agent_source_id`, version and declared package slug.
 
@@ -143,7 +164,7 @@ agt list [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 ## `agt remove`
 
-Use `agt list` to check the UID, then remove the installation directory and its entry in `registry.json`. When targeting an active Aegyce OS runtime, `agt remove` refuses to mutate system-managed agents and directs users to manage them via `aegyce` (`/agents`).
+Use `agt list` to check the UID or source ID, then remove the installation directory and its entry in `registry.json`. When targeting an active Aegyce OS runtime, `agt remove` refuses to mutate system-managed agents and directs users to manage them via `aegyce` (`/agents`).
 
 ```bash
 agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
@@ -151,7 +172,7 @@ agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
 
 | Argument / Flag | Required | Default | Description |
 | --- | --- | --- | --- |
-| `<AGENT_ID>` | Yes | — | Installed repository UID or unambiguous package slug. |
+| `<AGENT_ID>` | Yes | — | Repository UID, full local source ID or unambiguous package slug. |
 | `--target <TARGET>` | No | `auto` | `auto`, `aegyce`, or `local`. |
 | `--dir <DIR>` | No | `~/.local/share/agt` | Local managed directory override. |
 | `--json` | No | `false` | Emit structured JSON output. |
@@ -163,7 +184,7 @@ agt remove <AGENT_ID> [--target auto|aegyce|local] [--dir <DIR>] [--json]
 Scaffold a clean, spec-compliant `.agt` source directory ready to pack immediately.
 
 ```bash
-agt init <DIR> --name <SLUG> --namespace <NS> \
+agt init <DIR> --name <SLUG> [--namespace <NS>] \
   [--display-name <NAME>] \
   [--kind general|collaboration|domain] \
   [--python 3.11|3.12|3.13|3.14]
@@ -173,7 +194,7 @@ agt init <DIR> --name <SLUG> --namespace <NS> \
 | --- | --- | --- | --- |
 | `<DIR>` | Yes | — | Target directory to create or populate (must be empty; must not be a symlink). |
 | `--name <SLUG>` | Yes | — | Lowercase kebab-case package name (`[a-z0-9-]`). |
-| `--namespace <NS>` | Yes | — | Lowercase kebab-case publisher namespace (`system` is reserved). |
+| `--namespace <NS>` | No | Short hostname | Lowercase letters, digits and hyphens. An explicit value takes precedence. `system` is reserved. |
 | `--display-name <NAME>` | No | Title-cased `--name` | Human-readable display name written to `agent.toml` and starter files. |
 | `--kind <KIND>` | No | `domain` | Keep the default `domain` for Marketplace submissions. The built-in Aesy and Aeco agents use `general` and `collaboration`, respectively. |
 | `--python <MINOR>` | No | `3.12` | Managed Python minor version (`3.11`, `3.12`, `3.13`, or `3.14`). |

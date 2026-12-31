@@ -9,13 +9,11 @@ use std::{
 
 use agt::{
     AGT_VERSION,
-    archive::{Archive, InspectedArchive, VerifiedArchiveFile},
-    crypto::{
-        TrustStore, TrustVerification, sign_archive_file, verify_and_unpack_file,
-        verify_archive_file,
-    },
+    archive::{Archive, InspectedArchive},
+    crypto::{TrustStore, sign_archive_file, verify_and_unpack_file, verify_archive_file},
     format_byte_size,
     guard::bounded_read,
+    identity::{AgentOrigin, publisher_label},
     init::{InitOptions, scaffold_package},
     install::{
         InstallOptions, InstallOutcome, InstallReport, InstallTarget, ListReport, RemoveReport,
@@ -209,7 +207,7 @@ enum Command {
     },
     /// Remove a locally installed agent from the standalone managed directory.
     Remove {
-        /// Installed repository UID or unambiguous package slug to remove.
+        /// Repository UID, local source ID or unambiguous package slug to remove.
         agent_id: String,
         /// Removal target: auto (detect Aegyce runtime), aegyce, or local (defaults to config default_target).
         #[arg(long, value_enum)]
@@ -228,9 +226,9 @@ enum Command {
         /// Lowercase kebab-case package name / agent slug.
         #[arg(long)]
         name: String,
-        /// Lowercase kebab-case publisher namespace.
+        /// Publisher namespace (defaults to this machine's short hostname).
         #[arg(long)]
-        namespace: String,
+        namespace: Option<String>,
         /// Human-readable display name (defaults to title-cased --name).
         #[arg(long)]
         display_name: Option<String>,
@@ -319,6 +317,8 @@ struct VerifySummary {
     signed: bool,
     trust_verified: bool,
     certified_namespace: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<AgentOrigin>,
 }
 
 #[derive(Serialize)]
@@ -464,14 +464,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_init(
     dir: &Path,
     name: String,
-    namespace: String,
+    namespace: Option<String>,
     display_name: Option<String>,
     kind: AgentKind,
     python_minor: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let options = InitOptions {
         name,
-        namespace,
+        namespace: match namespace {
+            Some(namespace) => namespace,
+            None => agt::init::local_namespace()?,
+        },
         display_name,
         kind,
         python_minor,
@@ -568,19 +571,20 @@ fn cmd_unpack(
     Ok(())
 }
 
-fn verified_archive(
-    input: &Path,
-    trust_dir: Option<&Path>,
-) -> Result<(VerifiedArchiveFile, Option<TrustVerification>), Box<dyn std::error::Error>> {
-    let store = trust_dir.map(TrustStore::from_dir).transpose()?;
-    Ok(verify_archive_file(input, store.as_ref())?)
-}
-
 fn verify_file(
     input: &Path,
     trust_dir: Option<&Path>,
 ) -> Result<VerifySummary, Box<dyn std::error::Error>> {
-    let (verified, verification) = verified_archive(input, trust_dir)?;
+    let (verified, verification) = if let Some(dir) = trust_dir {
+        verify_archive_file(input, Some(&TrustStore::from_dir(dir)?))?
+    } else {
+        let file = Archive::verify_file_integrity(input)?;
+        let publisher = file
+            .signed
+            .then(|| agt::install::local_publisher(&file, None, None))
+            .transpose()?;
+        (file, publisher)
+    };
     let pb = &verified.descriptor;
     let large_package_risk = verified.is_large_package();
     Ok(VerifySummary {
@@ -597,6 +601,10 @@ fn verify_file(
         signed: verification.is_some(),
         trust_verified: verification.is_some_and(|v| v.trust_verified),
         certified_namespace: verification.is_some_and(|v| v.certified_namespace),
+        origin: verification
+            .filter(|v| v.trust_verified)
+            .map(|v| v.origin(&pb.source_namespace))
+            .transpose()?,
     })
 }
 
@@ -705,6 +713,14 @@ fn print_verify(path: &Path, summary: &VerifySummary) -> io::Result<()> {
         summary.certified_namespace,
         summary.descriptor_sha256
     )?;
+    if let Some(origin) = summary.origin {
+        writeln!(
+            out,
+            "Publisher: @{} ({})",
+            summary.source_namespace,
+            origin.label()
+        )?;
+    }
     if summary.large_package_risk {
         writeln!(
             out,
@@ -722,7 +738,11 @@ fn print_verify(path: &Path, summary: &VerifySummary) -> io::Result<()> {
 fn print_inspect(summary: &InspectSummary) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "agent_id: {}", summary.agent_id)?;
-    writeln!(out, "name: {}", summary.name)?;
+    writeln!(
+        out,
+        "name: {}",
+        publisher_label(&summary.name, &summary.source_namespace)
+    )?;
     writeln!(out, "kind: {}", summary.kind)?;
     writeln!(out, "agent_version: {}", summary.agent_version)?;
     writeln!(
@@ -955,12 +975,12 @@ fn print_install(report: &InstallReport) -> io::Result<()> {
         .unwrap_or("-");
     writeln!(
         out,
-        "{action} {} {} (target={}, source={}, namespace={}, size={}, trust_verified={}, certified={}, dest={})",
-        report.agent_id,
+        "{action} {} {} (target={}, source={}, origin={}, size={}, trust_verified={}, certified={}, dest={})",
+        publisher_label(&report.display_name, &report.publisher_namespace),
         report.version,
         report.target,
         report.source,
-        report.publisher_namespace,
+        report.origin.label(),
         format_byte_size(report.archive_size),
         report.trust_verified,
         report.certified_namespace,
@@ -995,18 +1015,27 @@ fn print_search(report: &SearchReport) -> io::Result<()> {
             .unwrap_or_default()
             .max(header.len())
     };
-    let slug_w = width("AGENT", |a| &a.package_slug);
+    let labels = report
+        .agents
+        .iter()
+        .map(|a| publisher_label(&a.display_name, &a.publisher_namespace))
+        .collect::<Vec<_>>();
+    let name_w = labels
+        .iter()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(5)
+        .max(5);
     let source_w = width("SOURCE", |a| a.source_label());
     let ver_w = width("VERSION", |a| &a.version);
     let kind_w = width("KIND", |a| &a.kind);
-    let ns_w = width("NAMESPACE", |a| &a.publisher_namespace);
     let repo_w = width("REPO", |a| a.repo.as_deref().unwrap_or("-"));
     writeln!(
         out,
-        "{:<16}  {:<slug_w$}  {:<source_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  SUMMARY",
-        "UID", "AGENT", "SOURCE", "VERSION", "KIND", "NAMESPACE", "REPO"
+        "{:<16}  {:<name_w$}  {:<source_w$}  {:<ver_w$}  {:<kind_w$}  {:<repo_w$}  SUMMARY",
+        "UID", "AGENT", "SOURCE", "VERSION", "KIND", "REPO"
     )?;
-    for agent in &report.agents {
+    for (agent, label) in report.agents.iter().zip(labels) {
         let prefix = if agent.is_large_package() {
             "[⚠ >0.5 GiB] "
         } else {
@@ -1015,13 +1044,11 @@ fn print_search(report: &SearchReport) -> io::Result<()> {
         let summary = truncate_summary(agent.primary_summary(), 72);
         writeln!(
             out,
-            "{:<16}  {:<slug_w$}  {:<source_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<repo_w$}  {prefix}{summary}",
+            "{:<16}  {label:<name_w$}  {:<source_w$}  {:<ver_w$}  {:<kind_w$}  {:<repo_w$}  {prefix}{summary}",
             agent.agent_uid,
-            agent.package_slug,
             agent.source_label(),
             agent.version,
             agent.kind,
-            agent.publisher_namespace,
             agent.repo.as_deref().unwrap_or("-")
         )?;
     }
@@ -1034,58 +1061,37 @@ fn print_list(report: &ListReport) -> io::Result<()> {
         writeln!(out, "No locally installed agents.")?;
         return Ok(());
     }
-    let id_w = report
+    let labels = report
         .agents
         .iter()
-        .map(|a| a.agent_id.len())
+        .map(|a| publisher_label(&a.display_name, &a.publisher_namespace))
+        .collect::<Vec<_>>();
+    let name_w = labels
+        .iter()
+        .map(|label| label.chars().count())
         .max()
         .unwrap_or(5)
         .max(5);
-    let ver_w = report
-        .agents
-        .iter()
-        .map(|a| a.version.len())
-        .max()
-        .unwrap_or(7)
-        .max(7);
-    let kind_w = report
-        .agents
-        .iter()
-        .map(|a| a.kind.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-    let ns_w = report
-        .agents
-        .iter()
-        .map(|a| a.publisher_namespace.len())
-        .max()
-        .unwrap_or(9)
-        .max(9);
+    let identity = |a: &agt::install::InstalledAgentRecord| {
+        a.agent_uid.as_deref().unwrap_or(&a.agent_source_id).len()
+    };
+    let id_w = report.agents.iter().map(identity).max().unwrap_or(16);
     writeln!(
         out,
-        "{:<16}  {:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  PATH",
-        "UID", "AGENT", "VERSION", "KIND", "NAMESPACE", "TRUST"
+        "{:<id_w$}  {:<name_w$}  {:<7}  {:<22}  PATH",
+        "UID / SOURCE ID", "AGENT", "VERSION", "ORIGIN"
     )?;
-    for agent in &report.agents {
-        let trust_label = if agent.trust_verified && agent.certified_namespace {
-            "certified"
-        } else if agent.trust_verified {
-            "trusted"
-        } else if agent.signed {
-            "uncertified"
+    for (agent, label) in report.agents.iter().zip(labels) {
+        let origin = if agent.signed {
+            agent.origin.label()
         } else {
-            "local-dev (unsigned)"
+            "uncertified (unsigned)"
         };
         writeln!(
             out,
-            "{:<16}  {:<id_w$}  {:<ver_w$}  {:<kind_w$}  {:<ns_w$}  {:<20}  {}",
-            agent.agent_uid.as_deref().unwrap_or("-"),
-            agent.agent_id,
+            "{:<id_w$}  {label:<name_w$}  {:<7}  {origin:<22}  {}",
+            agent.agent_uid.as_deref().unwrap_or(&agent.agent_source_id),
             agent.version,
-            agent.kind,
-            agent.publisher_namespace,
-            trust_label,
             agent.install_path
         )?;
     }

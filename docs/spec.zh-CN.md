@@ -48,9 +48,11 @@
 - **短标识符（`source.namespace`、`source.name`、Skill ID、Tool ID、知识条目 ID、MCP 服务 ID）**：仅允许小写 ASCII 字母、数字与连字符（`[a-z0-9-]`，长度 `1..=96` 字节）；命名空间 `system` 保留禁用。
 - **`agent_id`**：允许小写 ASCII 字母、数字及 `-`、`.`、`_`（长度 `1..=96` 字节，不能以 `.` 开头/结尾或含 `..`）；省略时默认取 `source.name`。
 
+`agt init`在创建时记录发布者。省略`--namespace`时，`Desk-07.lab.example`生成`desk-07`。主机名为`aegyce`或`system`时添加`local-`前缀。主机名无法生成合法标识时，请显式指定命名空间。`agt pack`按源码中的`[source]`生成清单。来源ID绑定命名空间、包名和架构。显示名请直接填写名称，界面自动追加发布者后缀。
+
 ## 4. `agent.toml` 结构示例
 
-开发者向智能体市场提交的包必须使用`kind = "domain"`。仅内置的Aesy使用`general`，Aeco使用`collaboration`。
+开发者向智能体市场提交的包必须使用`kind = "domain"`。内置智能体中只有Aesy和Aeco分别使用`general`和`collaboration`。AppCompat是系统内置的原生领域专家。
 
 ```toml
 schema_version = "aegyce-agent/1"

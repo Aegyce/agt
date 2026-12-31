@@ -1007,6 +1007,15 @@ pub fn valid_text(s: &str, limit: usize) -> bool {
     !s.is_empty() && s.len() <= limit && s.trim() == s && !s.chars().any(char::is_control)
 }
 
+/// The publisher suffix is rendered from the manifest, never part of the name.
+pub fn valid_display_name(name: &str) -> bool {
+    valid_text(name, 120)
+        && !name
+            .split_whitespace()
+            .skip(1)
+            .any(|word| word.starts_with('@'))
+}
+
 /// Validates an optional `large_package_reason` explanation string (trimmed, non-empty,
 /// clean public text without control characters or secrets, at most 1024 bytes).
 pub fn valid_large_package_reason(reason: &str) -> bool {
@@ -1061,7 +1070,7 @@ fn validate_configs(
             .as_deref()
             .is_some_and(|v| parse_version(v).is_err())
         || desc.source.as_ref().is_some_and(|s| s.id().is_err())
-        || !valid_text(&desc.display_name, 120)
+        || !valid_display_name(&desc.display_name)
         || !valid_text(&desc.summary, 512)
         || desc
             .large_package_reason

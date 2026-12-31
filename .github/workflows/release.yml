@@ -30,6 +30,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             archive_name: agt-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive_name: agt-linux-aarch64
           - os: macos-latest
             target: aarch64-apple-darwin
             archive_name: agt-macos-aarch64
@@ -74,7 +77,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Verify built binary version
+      - name: Exercise the packaged CLI on its target architecture
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -87,6 +90,10 @@ jobs:
             echo "The Linux archive requires a dynamic loader" >&2
             exit 1
           fi
+          WORK="$(mktemp -d)"
+          "$BIN" init "$WORK/sample" --name sample --namespace demo --python 3.12
+          "$BIN" pack "$WORK/sample" --output "$WORK/sample.agt"
+          "$BIN" verify "$WORK/sample.agt"
 
       - name: Package release tarball and SHA-256 checksum
         env:
@@ -145,6 +152,7 @@ jobs:
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           cd release-assets
           cat "agt-linux-x86_64-${VERSION}.tar.gz.sha256" \
+              "agt-linux-aarch64-${VERSION}.tar.gz.sha256" \
               "agt-macos-aarch64-${VERSION}.tar.gz.sha256" > SHA256SUMS
           sha256sum -c SHA256SUMS
           ASSETS=(*.tar.gz *.tar.gz.sha256 SHA256SUMS)
@@ -153,10 +161,12 @@ jobs:
             printf 'Standalone `agt` %s CLI release for searching, installing, creating, packing, signing, verifying, inspecting, and unpacking Aegyce `.agt` agent packages.\n\n' "$VERSION"
             printf '### Included Prebuilt Archives\n\n'
             printf -- '- `agt-linux-x86_64-%s.tar.gz` (Linux `x86_64`)\n' "$VERSION"
+            printf -- '- `agt-linux-aarch64-%s.tar.gz` (Linux `aarch64`)\n' "$VERSION"
             printf -- '- `agt-macos-aarch64-%s.tar.gz` (macOS `aarch64`)\n\n' "$VERSION"
             printf '### Verification\n\n'
             printf 'Download the archive and its matching `.sha256` file. Run the check for your platform before extraction.\n\n'
-            printf 'Linux `sha256sum -c agt-linux-x86_64-%s.tar.gz.sha256`\n\n' "$VERSION"
+            printf 'Linux x86_64 `sha256sum -c agt-linux-x86_64-%s.tar.gz.sha256`\n\n' "$VERSION"
+            printf 'Linux ARM64 `sha256sum -c agt-linux-aarch64-%s.tar.gz.sha256`\n\n' "$VERSION"
             printf 'macOS `shasum -a 256 -c agt-macos-aarch64-%s.tar.gz.sha256`\n' "$VERSION"
           } > "$NOTES_FILE"
           gh release create "$TAG" "${ASSETS[@]}" \

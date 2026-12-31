@@ -167,7 +167,7 @@ fn build_fixture() -> MarketplaceFixture {
 
     // Build real .agt packages
     let build_pkg = |name: &str, ns: &str, display: &str, kind: AgentKind| -> Archive {
-        let src = root.join(format!("src-{name}"));
+        let src = root.join(format!("src-{ns}-{name}"));
         scaffold_package(
             &src,
             &InitOptions {
@@ -206,6 +206,34 @@ fn build_fixture() -> MarketplaceFixture {
         Some(inter_cert.pem().as_bytes()),
     )
     .unwrap();
+
+    // A different, independently certified publisher uses the same package name.
+    let other = build_pkg("demo-general", "aesy", "Demo General", AgentKind::Domain);
+    let other = sign_archive(
+        &other,
+        leaf_aesy_pem.as_bytes(),
+        &Zeroizing::new(leaf_aesy_key.as_bytes().to_vec()),
+        Some(inter_cert.pem().as_bytes()),
+    )
+    .unwrap();
+    fs::write(root.join("other.agt"), other.bytes()).unwrap();
+    // Same source and version, changed payload and a new valid signature.
+    let mut files = general_unsigned.payload();
+    files
+        .get_mut("agent.toml")
+        .unwrap()
+        .1
+        .extend_from_slice(b"\n# reissued\n");
+    let updated =
+        Archive::unsigned(general_unsigned.manifest.source.clone(), "1.0", &files).unwrap();
+    let updated = sign_archive(
+        &updated,
+        leaf_aegyce_pem.as_bytes(),
+        &Zeroizing::new(leaf_aegyce_key.as_bytes().to_vec()),
+        Some(inter_cert.pem().as_bytes()),
+    )
+    .unwrap();
+    fs::write(root.join("updated.agt"), updated.bytes()).unwrap();
 
     let local_unsigned = build_pkg("local-dev", "sandbox", "Local Dev", AgentKind::Domain);
     let local_self_signed = sign_archive(
@@ -466,7 +494,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains(&uid("demo-general")));
     assert!(stdout.contains("acme/demo-general"));
-    assert!(stdout.contains("demo-general"));
+    assert!(stdout.contains("Demo General @aegyce"));
     assert!(!stdout.contains("demo-domain"));
 
     // 4. Dry-run install verifies package without modifying disk
@@ -530,7 +558,10 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert_eq!(installed["certified_namespace"], true);
     assert!(
         local_dir
-            .join(format!("agents/@{}/1.0/agent.toml", uid("demo-general")))
+            .join(format!(
+                "agents/github/acme/demo-general/1-0/{}/agent.toml",
+                fx.signed_general_sha256
+            ))
             .is_file()
     );
     assert!(local_dir.join("registry.json").is_file());
@@ -583,7 +614,9 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     assert!(table.status.success());
     let table_text = String::from_utf8(table.stdout).unwrap();
     assert!(table_text.contains("demo-general"));
-    assert!(table_text.contains("certified"));
+    assert!(table_text.contains("Demo General @aegyce"));
+    // A custom CA cannot confer native status even for a reserved namespace.
+    assert_eq!(installed["origin"], "uncertified");
 
     // 7. Remove demo-general and verify registry + directory cleanup
     let out = agt_cmd_isolated(&fx.root)
@@ -602,11 +635,7 @@ fn mock_catalog_search_install_list_remove_round_trip() {
     let removed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(removed["removed"], true);
     assert_eq!(removed["agent_id"], "demo-general");
-    assert!(
-        !local_dir
-            .join(format!("agents/@{}", uid("demo-general")))
-            .exists()
-    );
+    assert!(!local_dir.join("agents/github/acme/demo-general").exists());
 
     // Removing again fails
     let again = agt_cmd_isolated(&fx.root)
@@ -641,25 +670,92 @@ fn mock_catalog_search_install_list_remove_round_trip() {
 }
 
 #[test]
+fn a_renamed_download_and_a_repository_install_share_one_source() {
+    let fx = build_fixture();
+    let downloaded = fx.root.join("Downloaded Agent.agt");
+    fs::copy(&fx.signed_general_pkg, &downloaded).unwrap();
+    let id = uid("demo-general");
+    let base = fx.root.join("managed");
+    let install = |from_file: bool| {
+        let mut cmd = agt_cmd_isolated(&fx.root);
+        cmd.arg("install");
+        if from_file {
+            cmd.arg(&downloaded);
+        } else {
+            cmd.arg(&id).arg("--catalog").arg(&fx.catalog_path);
+        }
+        let out = cmd
+            .arg("--trust-dir")
+            .arg(&fx.trust_dir)
+            .args(["--json", "--target", "local", "--dir"])
+            .arg(&base)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let local = install(true);
+    let market = install(false);
+    let repeated = install(true);
+    assert_eq!(local["agent_source_id"], market["agent_source_id"]);
+    assert_eq!(market["agent_uid"], id);
+    assert_eq!(repeated["agent_uid"], id);
+    assert_eq!(repeated["install_path"], market["install_path"]);
+    assert_eq!(repeated["source"], "local-file");
+    assert_eq!(repeated["trust_verified"], true);
+    assert_eq!(
+        repeated["origin"], "uncertified",
+        "a private test CA cannot grant official certification"
+    );
+    assert_eq!(
+        agt::install::load_local_registry(&base)
+            .unwrap()
+            .agents
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn equal_slugs_have_independent_search_install_and_removal() {
     let fx = build_fixture();
     let mut catalog: serde_json::Value =
         serde_json::from_slice(&fs::read(&fx.catalog_path).unwrap()).unwrap();
     let agents = catalog["agents"].as_array_mut().unwrap();
     let mut second = agents[0].clone();
-    second["normalized_repo_url"] = repo_url("another-repo").into();
-    second["repo_sha256"] = digest(repo_url("another-repo").as_bytes()).into();
-    second["agent_uid"] = uid("another-repo").into();
+    let url = "https://github.com/example/another-repo";
+    let hash = digest(url.as_bytes());
+    let other = hash[..16].to_owned();
+    second["normalized_repo_url"] = url.into();
+    second["repo_sha256"] = hash.into();
+    second["agent_uid"] = other.clone().into();
     agents.push(second);
+    let err = agt::catalog::Catalog::parse(&serde_json::to_vec(&catalog).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("publisher already uses"));
+    let other_pkg = fs::read(fx.root.join("other.agt")).unwrap();
+    let second = &mut catalog["agents"][2];
+    second["agent_source_id"] = Archive::parse(&other_pkg)
+        .unwrap()
+        .manifest
+        .agent_source_id
+        .clone()
+        .into();
+    second["publisher_namespace"] = "aesy".into();
+    second["asset_name"] = "other.agt".into();
+    second["kind"] = "domain".into();
+    second["sha256"] = digest(&other_pkg).into();
     let encoded = serde_json::to_vec(&catalog).unwrap();
     let index = agt::catalog::Catalog::parse(&encoded).unwrap();
-    let general = &index.agents[0];
-    let domain = &index.agents[1];
-    assert_eq!(index.uid_for_source(&general.agent_source_id), None);
-    assert_eq!(
-        index.uid_for_source(&domain.agent_source_id),
-        Some(domain.agent_uid.as_str())
-    );
+    for agent in &index.agents {
+        assert_eq!(
+            index.uid_for_source(&agent.agent_source_id),
+            Some(agent.agent_uid.as_str())
+        );
+    }
     fs::write(&fx.catalog_path, encoded).unwrap();
     let base = fx.root.join("managed");
     let run = |args: &[&str]| {
@@ -677,8 +773,11 @@ fn equal_slugs_have_independent_search_install_and_removal() {
         cmd.arg("--json").output().unwrap()
     };
     let first = uid("demo-general");
-    let other = uid("another-repo");
-    for (query, count) in [("demo-general", 2), ("acme/another-repo", 1), (&other, 1)] {
+    for (query, count) in [
+        ("demo-general", 2),
+        ("example/another-repo", 1),
+        (&other, 1),
+    ] {
         let hits = run(&["search", query]);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&hits.stdout).unwrap()["count"],
@@ -688,7 +787,7 @@ fn equal_slugs_have_independent_search_install_and_removal() {
     let ambiguous = run(&["install", "demo-general@1.0"]);
     let reason = String::from_utf8(ambiguous.stderr).unwrap();
     assert!(!ambiguous.status.success() && !base.exists());
-    for text in [&first, &other, "acme/another-repo", "acme/demo-general"] {
+    for text in [&first, &other, "example/another-repo", "acme/demo-general"] {
         assert!(reason.contains(text), "{reason}");
     }
     for selector in [first.clone(), format!("{other}@1.0")] {
@@ -700,12 +799,81 @@ fn equal_slugs_have_independent_search_install_and_removal() {
         );
     }
     assert!(!run(&["remove", "demo-general"]).status.success());
-    let path = |id: &str| base.join(format!("agents/@{id}/1.0/agent.toml"));
+    let path = |id: &str| {
+        let row = index.agents.iter().find(|a| a.agent_uid == id).unwrap();
+        base.join("agents/github")
+            .join(row.source_label())
+            .join("1-0")
+            .join(&row.sha256)
+            .join("agent.toml")
+    };
     assert!(path(&first).is_file() && path(&other).is_file());
     assert!(run(&["remove", &other]).status.success());
     assert!(path(&first).is_file() && !path(&other).exists());
     assert!(run(&["remove", "demo-general"]).status.success());
     assert!(!path(&first).exists());
+}
+
+#[test]
+fn signed_reissue_switches_atomically_without_replacing_the_in_use_tree() {
+    let fx = build_fixture();
+    let base = fx.root.join("installed");
+    let install = |archive: &Path| {
+        agt_cmd_isolated(&fx.root)
+            .arg("install")
+            .arg(archive)
+            .arg("--trust-dir")
+            .arg(&fx.trust_dir)
+            .args(["--target", "local", "--dir"])
+            .arg(&base)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let active = || {
+        let registry = agt::install::load_local_registry(&base).unwrap();
+        assert_eq!(registry.agents.len(), 1);
+        PathBuf::from(&registry.agents[0].install_path).join("agent.toml")
+    };
+    assert!(install(&fx.signed_general_pkg).status.success());
+    let first = active();
+    let prior = fs::read(&first).unwrap();
+    let updated = fx.root.join("updated.agt");
+    assert!(install(&updated).status.success());
+    let current = active();
+    assert_ne!(first, current);
+    assert!(fs::read_to_string(&current).unwrap().contains("# reissued"));
+    assert!(install(&updated).status.success());
+    assert_eq!(active(), current);
+    fs::write(&updated, b"bad archive").unwrap();
+    assert!(!install(&updated).status.success());
+    assert_eq!(active(), current);
+    assert_eq!(fs::read(&first).unwrap(), prior);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_directories_do_not_follow_a_symlinked_owner() {
+    let fx = build_fixture();
+    let dir = fx.root.join("managed");
+    let owner = dir.join("agents/github/acme");
+    let other = fx.root.join("unrelated");
+    fs::create_dir_all(owner.parent().unwrap()).unwrap();
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &owner).unwrap();
+    let out = agt_cmd_isolated(&fx.root)
+        .args(["install", "demo-general", "--catalog"])
+        .arg(&fx.catalog_path)
+        .arg("--trust-dir")
+        .arg(&fx.trust_dir)
+        .args(["--target", "local", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
+    assert!(other.read_dir().unwrap().next().is_none());
+    assert!(!dir.join("registry.json").exists());
 }
 
 #[test]
@@ -967,7 +1135,15 @@ fn local_agt_unsigned_gate_vs_allow_unsigned() {
     assert_eq!(report["source"], "local-file");
     assert_eq!(report["signed"], false);
     assert_eq!(report["trust_verified"], false);
-    assert!(local_dir.join("agents/local-dev/1.0/agent.toml").is_file());
+    let local = Path::new(report["install_path"].as_str().unwrap());
+    assert!(
+        local.starts_with(
+            local_dir
+                .join("agents/local")
+                .join(report["agent_source_id"].as_str().unwrap())
+        )
+    );
+    assert!(local.join("agent.toml").is_file());
 
     let list_table = agt_cmd_isolated(&fx.root)
         .args([
@@ -981,7 +1157,7 @@ fn local_agt_unsigned_gate_vs_allow_unsigned() {
         .unwrap();
     assert!(list_table.status.success());
     let list_text = String::from_utf8(list_table.stdout).unwrap();
-    assert!(list_text.contains("local-dev (unsigned)"));
+    assert!(list_text.contains("uncertified (unsigned)"));
 
     // 4. Signed local .agt verified against explicit --trust-dir succeeds without --allow-unsigned
     let out = agt_cmd_isolated(&fx.root)
