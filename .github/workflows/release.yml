@@ -169,8 +169,16 @@ jobs:
             printf 'Linux ARM64 `sha256sum -c agt-linux-aarch64-%s.tar.gz.sha256`\n\n' "$VERSION"
             printf 'macOS `shasum -a 256 -c agt-macos-aarch64-%s.tar.gz.sha256`\n' "$VERSION"
           } > "$NOTES_FILE"
-          gh release create "$TAG" "${ASSETS[@]}" \
-            --verify-tag --latest \
-            --title "agt ${VERSION}" \
-            --notes-file "$NOTES_FILE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --verify-tag --latest \
+              --title "agt ${VERSION}" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --verify-tag --latest \
+              --title "agt ${VERSION}" \
+              --notes-file "$NOTES_FILE"
+          fi
           rm -f "$NOTES_FILE"

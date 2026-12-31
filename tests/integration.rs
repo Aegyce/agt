@@ -418,8 +418,9 @@ fn full_cli_round_trip_init_pack_sign_verify_inspect_unpack() {
     assert!(status.success());
     assert_eq!(first_bytes, fs::read(&repacked).unwrap());
 
-    // 9. OpenSSL interoperability check when OpenSSL 3 is available on the host
-    if cfg!(target_os = "linux") && Path::new("/usr/bin/openssl").is_file() {
+    // 9. OpenSSL interoperability check when OpenSSL 3.2+ is available on the host
+    // (OpenSSL 3.0/3.1 reject SHA-512 in eddsa_digest_signverify_init for CMS signedAttrs).
+    if cfg!(target_os = "linux") && openssl_supports_ed25519_cms() {
         let archive = Archive::parse(&fs::read(&pkg_signed).unwrap()).unwrap();
         let ossl_dir = tempfile::tempdir().unwrap();
         let digest_bytes = sha2::Sha256::digest(archive.manifest.canonical().unwrap());
@@ -460,6 +461,32 @@ fn full_cli_round_trip_init_pack_sign_verify_inspect_unpack() {
             digest_bytes.as_slice()
         );
     }
+}
+
+fn openssl_supports_ed25519_cms() -> bool {
+    if !Path::new("/usr/bin/openssl").is_file() {
+        return false;
+    }
+    let Ok(output) = Command::new("/usr/bin/openssl").arg("version").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some(ver) = text.split_whitespace().nth(1) else {
+        return false;
+    };
+    let mut parts = ver.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor) >= (3, 2)
 }
 
 use sha2::Digest;
